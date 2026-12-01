@@ -1,0 +1,18 @@
+[gd_scene load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://scripts/main.gd" id="1_main"]
+[ext_resource type="Script" path="res://scripts/scene/orbit_camera.gd" id="2_orbit"]
+
+[node name="Main" type="Node3D"]
+script = ExtResource("1_main")
+
+[node name="Camera" type="Camera3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 150, 26, 165)
+fov = 50.0
+near = 0.1
+far = 3000.0
+script = ExtResource("2_orbit")
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+
+[node name="HUD" type="CanvasLayer" parent="."]

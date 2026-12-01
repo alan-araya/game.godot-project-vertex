@@ -1,0 +1,247 @@
+// Raymarch do tornado em compute, numa textura HDR de resolução reduzida.
+//   rgb = luz recolhida ao longo do raio · a = quanto do fundo sobra
+//
+// Três trechos por raio, do mais perto para o mais longe:
+//   caixa   a caixa da simulação: densidades advectadas pelo solver + sombra do sol
+//   funil   acima da caixa, até a base da nuvem: o funil de condensação analítico
+//           (mesma condição física do solver: déficit de pressão >= rho·g·(base - z))
+//   nuvem   a camada de nuvem da tempestade, com a nuvem-parede em volta do funil
+// O raio para na profundidade da cena. Passo inicial aleatório por pixel, que o
+// filtro temporal média.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 1) uniform sampler3D dens_tex;
+layout(set = 0, binding = 2) uniform sampler3D shadow_tex;
+layout(set = 0, binding = 3) uniform sampler3D noise_tex;
+layout(set = 0, binding = 4) uniform sampler2D depth_tex;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D dst;
+
+#include "inc/volume_common.glslinc"
+
+const vec3 ALBEDO_COND = vec3(0.62, 0.64, 0.67);
+const vec3 ALBEDO_DUST = vec3(0.34, 0.26, 0.18);
+const vec3 ALBEDO_SMOKE = vec3(0.3, 0.28, 0.26);
+
+float noise_a(vec3 p) {
+	return textureLod(noise_tex, p, 0.0).a;
+}
+
+float vatistas_deficit(float rho) {
+	return PI * 0.5 - atan(rho * rho);
+}
+
+// Condensado de equilíbrio do funil acima da caixa (0..1), a normal aproximada e
+// quanto o ponto está para dentro da superfície (0 na borda, 1 no eixo).
+float funnel_density(vec3 p, out vec3 normal, out float inside) {
+	normal = vec3(0.0, 1.0, 0.0);
+	inside = 0.0;
+	if (V.post.w > 0.5) return 0.0;
+	vec2 c = V.center.xz + V.vortex.zw * p.y;
+	vec2 d = p.xz - c;
+	float r = length(d) + 1.0e-4;
+	float R = V.center.w * (1.0 + V.vortex.y * p.y);
+	float rho = r / R;
+	float vmax = V.vortex.x * VINTENSITY;
+	// 0,7813 = ALOFT²: quem define a pressão é o vento acima da camada limite
+	float pdef = RHO_AIR * 0.7813 * vmax * vmax * vatistas_deficit(rho);
+	float need = RHO_AIR * GRAVITY * max(CLOUD_BASE - p.y, 0.0);
+	// o ruído gira com o funil e sobe com a corrente: a superfície parece torcer
+	float ang = -VTIME * vmax / max(R, 1.0) * 0.35;
+	float ca = cos(ang);
+	float sa = sin(ang);
+	vec3 q = vec3(d.x * ca - d.y * sa, p.y - VTIME * 14.0, d.x * sa + d.y * ca);
+	float n1 = noise_a(q / 61.0) - 0.5;
+	float n2 = noise_a(q / 19.0 + 0.37) - 0.5;
+	float ragged = n1 * 0.7 + n2 * 0.4;
+	float excess = pdef / max(need, 1.0) - 1.0 + ragged;
+	// a normal segue o raio e é amassada pelo ruído (as dobras da superfície)
+	normal = normalize(vec3(d.x / r, 0.2, d.y / r) + vec3(n2, n1, -n2) * 1.2);
+	inside = clamp(excess * 0.8, 0.0, 1.0);
+	return sstep(0.0, 0.18, excess);
+}
+
+// Camada de nuvem: base irregular, mais baixa em volta do funil (nuvem-parede).
+float deck_density(vec3 p) {
+	vec2 c = V.center.xz + V.vortex.zw * p.y;
+	float r = length(p.xz - c);
+	float wall = (V.post.w > 0.5) ? 0.0 : 70.0 * exp(-r * r / (160.0 * 160.0)) * VINTENSITY;
+	vec3 q = p + vec3(VTIME * 6.0, 0.0, VTIME * 3.0);
+	float bumps = (noise_a(q / 310.0) - 0.5) * 90.0 + (noise_a(q / 97.0 + 0.2) - 0.5) * 40.0;
+	float base = CLOUD_BASE - wall + bumps;
+	return sstep(base - 12.0, base + 45.0, p.y) * DECK_DENSITY;
+}
+
+vec2 slab(float y0, float y1, float eye_y, float rd_y) {
+	float inv = 1.0 / (abs(rd_y) < 1.0e-5 ? 1.0e-5 : rd_y);
+	float a = (y0 - eye_y) * inv;
+	float b = (y1 - eye_y) * inv;
+	return vec2(min(a, b), max(a, b));
+}
+
+void main() {
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 size = imageSize(dst);
+	if (any(greaterThanEqual(px, size))) return;
+
+	vec2 uv = (vec2(px) + 0.5) / vec2(size);
+	vec3 eye = V.eye.xyz;
+	vec3 fwd = V.cam_z.xyz;
+	vec3 rd = normalize(fwd + V.cam_x.xyz * (uv.x * 2.0 - 1.0) + V.cam_y.xyz * (1.0 - uv.y * 2.0));
+
+	// geometria da cena (Z invertido: 1 = perto, 0 = longe)
+	float cam_near = V.eye.w;
+	float cam_far = V.cam_x.w;
+	float depth = texelFetch(depth_tex, ivec2(uv * V.sizes.zw), 0).r;
+	float view_z = cam_near * cam_far / (cam_near + depth * (cam_far - cam_near));
+	float t_scene = depth <= 0.0 ? 1.0e9 : view_z / max(dot(rd, fwd), 0.001);
+
+	vec3 sun = V.sun_dir.xyz;
+	vec3 sun_light = V.sun_color.rgb * V.sun_dir.w;
+	vec3 sky_light = V.sky_color.rgb * V.sun_color.w;
+	// espalhamento para a frente (Henyey-Greenstein, g = 0.45), normalizado para média 1
+	const float g = 0.45;
+	float phase = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * dot(rd, sun), 1.5);
+	float flash = V.post.z;
+
+	float ign = fract(dot(vec2(px), vec2(0.06711056, 0.00583715)) * 52.9829189 + V.cam_y.w * 0.61803);
+
+	vec3 color = vec3(0.0);
+	float trans = 1.0;
+
+	// ---- intervalos ----------------------------------------------------------
+	vec3 lo = V.box_min.xyz;
+	vec3 box = V.box_size.xyz;
+	float box_top = lo.y + box.y;
+	vec3 inv = 1.0 / (rd + vec3(0.00001));
+	vec3 t0 = (lo - eye) * inv;
+	vec3 t1 = (lo + box - eye) * inv;
+	vec3 a3 = min(t0, t1);
+	vec3 b3 = max(t0, t1);
+	float box_near = max(max(max(a3.x, a3.y), a3.z), 0.0);
+	float box_far = min(min(min(b3.x, b3.y), b3.z), t_scene);
+
+	// trecho do funil: cilindro em volta do eixo (raio de 4 núcleos), entre o topo da caixa e a nuvem
+	vec2 fs = slab(box_top, CLOUD_BASE + 40.0, eye.y, rd.y);
+	float f_near = max(fs.x, 0.0);
+	float f_far = min(fs.y, t_scene);
+	{
+		float mid_y = (box_top + CLOUD_BASE) * 0.5;
+		vec2 c = V.center.xz + V.vortex.zw * mid_y;
+		float Rc = V.center.w * (1.0 + V.vortex.y * CLOUD_BASE) * 4.0 + 30.0;
+		vec2 o = eye.xz - c;
+		float qa = dot(rd.xz, rd.xz);
+		float qb = dot(o, rd.xz);
+		float qc = dot(o, o) - Rc * Rc;
+		float disc = qb * qb - qa * qc;
+		if (disc > 0.0 && qa > 1.0e-8) {
+			float sq = sqrt(disc);
+			f_near = max(f_near, (-qb - sq) / qa);
+			f_far = min(f_far, (-qb + sq) / qa);
+		} else {
+			f_far = -1.0;
+		}
+	}
+
+	// trecho da camada de nuvem, limitado ao raio do volume desenhado
+	vec2 ds = slab(CLOUD_BASE - 130.0, RENDER_TOP, eye.y, rd.y);
+	float d_near = max(ds.x, 0.0);
+	float d_far = min(min(ds.y, t_scene), d_near + 1500.0);
+
+	// a caixa fica sempre abaixo dos outros dois trechos: olhando para cima ela vem primeiro
+	bool box_first = rd.y >= 0.0 || eye.y < box_top;
+
+	for (int pass = 0; pass < 3; pass++) {
+		int which = box_first ? pass : 2 - pass;
+		if (trans < 0.01) break;
+
+		if (which == 0 && box_far > box_near) {
+			// ---- caixa da simulação ----
+			int steps = int(V.cam_z.w);
+			float dl = (box_far - box_near) / float(steps);
+			float t = box_near + dl * ign;
+			for (int i = 0; i < steps; i++) {
+				vec3 pos = eye + rd * t;
+				vec3 uvw = (pos - lo) / box;
+				vec4 d = textureLod(dens_tex, uvw, 0.0);
+				float sigma = d.a * DENS_GAIN;
+				if (sigma > 0.0004) {
+					vec4 sh = textureLod(shadow_tex, uvw, 0.0);
+					float mass = d.r * K_COND + d.g * K_DUST + d.b * K_SMOKE + 1.0e-6;
+					vec3 albedo = (ALBEDO_COND * d.r * K_COND + ALBEDO_DUST * d.g * K_DUST + ALBEDO_SMOKE * d.b * K_SMOKE) / mass;
+					// relevo: a normal é o gradiente da extinção (as dobras que a sombra grossa não mostra)
+					const vec3 e = vec3(0.012, 0.024, 0.012);
+					vec3 slope = vec3(
+						textureLod(dens_tex, uvw + vec3(e.x, 0.0, 0.0), 0.0).a,
+						textureLod(dens_tex, uvw + vec3(0.0, e.y, 0.0), 0.0).a,
+						textureLod(dens_tex, uvw + vec3(0.0, 0.0, e.z), 0.0).a) - d.a;
+					vec3 nrm = normalize(-slope + vec3(1.0e-5));
+					float facing = dot(nrm, sun) * 0.5 + 0.5;
+					float up = nrm.y * 0.5 + 0.5;
+					vec3 lit = albedo * (sun_light * sh.r * phase * (0.25 + 0.75 * facing)
+						+ sky_light * (0.25 + 0.75 * sh.g) * (0.45 + 0.55 * up) + vec3(flash * 3.0));
+					float seg = exp(-sigma * dl);
+					color += lit * (1.0 - seg) * trans;
+					trans *= seg;
+					if (trans < 0.01) break;
+				}
+				t += dl;
+			}
+		} else if (which == 1 && f_far > f_near) {
+			// ---- funil acima da caixa ----
+			const int STEPS = 40;
+			float dl = (f_far - f_near) / float(STEPS);
+			float t = f_near + dl * ign;
+			for (int i = 0; i < STEPS; i++) {
+				vec3 pos = eye + rd * t;
+				vec3 n;
+				float inside;
+				float q = funnel_density(pos, n, inside);
+				// some para dentro da camada de nuvem
+				q *= 1.0 - sstep(CLOUD_BASE - 10.0, CLOUD_BASE + 40.0, pos.y);
+				float sigma = q * K_COND * DENS_GAIN;
+				if (sigma > 0.0004) {
+					// o lado do sol acende; o lado de trás e o miolo ficam na sombra do próprio funil
+					float facing = dot(n, sun) * 0.5 + 0.5;
+					float self_shadow = exp(-inside * 4.0 * (1.3 - facing));
+					float up = n.y * 0.5 + 0.5;
+					// mais escuro perto da base da nuvem, que tampa o céu
+					float under = mix(1.0, 0.55, sstep(CLOUD_BASE - 120.0, CLOUD_BASE, pos.y));
+					vec3 lit = ALBEDO_COND * under * (sun_light * facing * facing * phase * self_shadow
+						+ sky_light * (0.3 + 0.7 * up) * (0.4 + 0.6 * self_shadow) + vec3(flash * 3.0));
+					float seg = exp(-sigma * dl);
+					color += lit * (1.0 - seg) * trans;
+					trans *= seg;
+					if (trans < 0.01) break;
+				}
+				t += dl;
+			}
+		} else if (which == 2 && d_far > d_near) {
+			// ---- camada de nuvem ----
+			const int STEPS = 28;
+			float dl = (d_far - d_near) / float(STEPS);
+			float t = d_near + dl * ign;
+			for (int i = 0; i < STEPS; i++) {
+				vec3 pos = eye + rd * t;
+				float q = deck_density(pos);
+				// a nuvem some na névoa perto da borda do volume desenhado
+				float horiz = length(pos.xz - eye.xz);
+				float fade = 1.0 - sstep(V.fog.w * 0.6, V.fog.w, horiz);
+				float sigma = q * fade;
+				if (sigma > 0.0002) {
+					// base escura, com a luz do horizonte entrando por baixo e pelos lados
+					float into = sstep(CLOUD_BASE - 60.0, CLOUD_BASE + 90.0, pos.y);
+					// relevo da base: o ruído que define a altura também clareia e escurece as barrigas
+					float belly = noise_a((pos + vec3(VTIME * 6.0, 0.0, VTIME * 3.0)) / 97.0 + 0.2);
+					vec3 lit = mix(V.fog.rgb * (0.2 + 0.25 * belly), sky_light * 0.12, into) + sun_light * 0.03 * phase + vec3(flash * 6.0 * (1.0 - into));
+					float seg = exp(-sigma * dl);
+					color += lit * (1.0 - seg) * trans;
+					trans *= seg;
+					if (trans < 0.01) break;
+				}
+				t += dl;
+			}
+		}
+	}
+
+	imageStore(dst, px, vec4(color, trans));
+}

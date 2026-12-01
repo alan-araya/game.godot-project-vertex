@@ -1,0 +1,50 @@
+// Diagnóstico (só para medir, leitura síncrona): 64 threads, cada uma varre uma
+// fatia das células e grava somas num buffer.
+//   out[t] = (soma div² antes, soma div² depois, células livres, velocidade máxima)
+// "antes" = vel_before (depois das forças, antes da projeção) · "depois" = vel_after.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 1) uniform sampler3D vel_before;
+layout(set = 0, binding = 2) uniform sampler3D vel_after;
+layout(set = 0, binding = 3) uniform sampler3D rhs_tex;
+layout(set = 0, binding = 4, std430) buffer Out {
+	vec4 acc[64];
+} O;
+
+#include "inc/wind_common.glslinc"
+
+float divergence(sampler3D v, ivec3 c, ivec3 top, int mask, float h) {
+	float x0 = (mask & 2) != 0 ? 0.0 : LOAD(v, clamp(c + ivec3(-1, 0, 0), ivec3(0), top)).x;
+	float x1 = (mask & 4) != 0 ? 0.0 : LOAD(v, clamp(c + ivec3(1, 0, 0), ivec3(0), top)).x;
+	float y0 = ((mask & 8) != 0 || c.y == 0) ? 0.0 : LOAD(v, clamp(c + ivec3(0, -1, 0), ivec3(0), top)).y;
+	float y1 = (mask & 16) != 0 ? 0.0 : LOAD(v, clamp(c + ivec3(0, 1, 0), ivec3(0), top)).y;
+	float z0 = (mask & 32) != 0 ? 0.0 : LOAD(v, clamp(c + ivec3(0, 0, -1), ivec3(0), top)).z;
+	float z1 = (mask & 64) != 0 ? 0.0 : LOAD(v, clamp(c + ivec3(0, 0, 1), ivec3(0), top)).z;
+	return (x1 - x0 + y1 - y0 + z1 - z0) / (2.0 * h);
+}
+
+void main() {
+	int t = int(gl_GlobalInvocationID.x);
+	ivec3 N = textureSize(vel_after, 0);
+	ivec3 top = N - 1;
+	float h = BOX_SIZE.x / float(N.x);
+	vec4 acc = vec4(0.0);
+	// amostra 1 em cada 2 células por eixo, longe das faces abertas
+	for (int z = 2 + (t & 1); z < N.z - 2; z += 2) {
+		if (((z >> 1) & 31) != (t >> 1)) continue;
+		for (int y = 1; y < N.y - 2; y += 2) {
+			for (int x = 2; x < N.x - 2; x += 2) {
+				ivec3 c = ivec3(x, y, z);
+				int mask = int(LOAD(rhs_tex, c).y + 0.5);
+				if ((mask & 1) != 0) continue;
+				float a = divergence(vel_before, c, top, mask, h);
+				float b = divergence(vel_after, c, top, mask, h);
+				acc.x += a * a;
+				acc.y += b * b;
+				acc.z += 1.0;
+				acc.w = max(acc.w, length(LOAD(vel_after, c).xyz));
+			}
+		}
+	}
+	O.acc[t] = acc;
+}

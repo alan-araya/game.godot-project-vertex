@@ -1,0 +1,210 @@
+// ---------------------------------------------------------------
+// Comum aos kernels do vento. Quem inclui declara antes:
+//   layout(local_size...) in;
+//   os samplers que usar, com estes nomes: noise_tex (3D), obst_tex (2D)
+//   e os defines USE_NOISE / USE_OBST.
+// O bloco SimParams é sempre o binding 0 (espelho em WindSim._pack_params).
+// O modelo analítico do vórtice tem um espelho em scripts/wind/tornado_model.gd:
+// mudou uma fórmula aqui, mude lá (tools/run_tests.gd e --selftest conferem os dois).
+// ---------------------------------------------------------------
+
+layout(set = 0, binding = 0, std140) uniform SimParams {
+	vec4 box_min;   // xyz · w = dt
+	vec4 box_size;  // xyz · w = tempo
+	vec4 center;    // xyz centro do vórtice no chão (y = 0) · w = raio do vento máximo R0 (m)
+	vec4 vortex;    // vmax tangencial (m/s), influxo radial máximo (m/s), profundidade do influxo zm (m), espessura da camada limite (m)
+	vec4 trans;     // xyz velocidade de translação (m/s) · w = alargamento do núcleo por metro de altura
+	vec4 shape;     // inclinação do eixo x, z (m/m) · duas células (0..1) · número de subvórtices
+	vec4 ambient;   // xyz vento ambiente a 10 m (m/s) · w = modo (0 tornado, 1 vento reto/furacão)
+	vec4 solver;    // taxa de relaxamento (1/s), confinamento de vorticidade, turbulência (1/s), sentido (+1 ciclônico)
+	vec4 ground;    // arrasto do chão (1/s), rugosidade z0 (m), base da nuvem (m), intensidade (0..1)
+	vec4 sub;       // fase dos subvórtices (rad), raio da órbita / R, força / vmax, rajada (0..1)
+	vec4 dens;      // taxa de condensação (1/s), taxa de poeira, vento que levanta poeira (m/s), queda da poeira (m/s)
+	vec4 dens2;     // evaporação (1/s), dissipação da poeira (1/s), dissipação dos destroços (1/s), número de baforadas
+	vec4 puff[8];   // xyz posição · w = força (poeira de destroço injetada neste passo)
+} P;
+
+#define BOX_MIN      P.box_min.xyz
+#define BOX_SIZE     P.box_size.xyz
+#define DT           P.box_min.w
+#define TIME         P.box_size.w
+#define CENTER       P.center.xyz
+#define CORE_R0      P.center.w
+#define VMAX         P.vortex.x
+#define UR_MAX       P.vortex.y
+#define INFLOW_Z     P.vortex.z
+#define BL_DELTA     P.vortex.w
+#define TRANSLATION  P.trans.xyz
+#define WIDEN        P.trans.w
+#define TILT         P.shape.xy
+#define TWO_CELL     P.shape.z
+#define SUB_COUNT    P.shape.w
+#define AMBIENT      P.ambient.xyz
+#define MODE         P.ambient.w
+#define NUDGE        P.solver.x
+#define CONFINE      P.solver.y
+#define TURBULENCE   P.solver.z
+#define HAND         P.solver.w
+#define GROUND_DRAG  P.ground.x
+#define ROUGH_Z0     P.ground.y
+#define CLOUD_BASE   P.ground.z
+#define INTENSITY    P.ground.w
+#define SUB_PHASE    P.sub.x
+#define SUB_ORBIT    P.sub.y
+#define SUB_STRENGTH P.sub.z
+#define GUST         P.sub.w
+#define COND_RATE    P.dens.x
+#define DUST_RATE    P.dens.y
+#define DUST_WIND    P.dens.z
+#define DUST_FALL    P.dens.w
+#define COND_FADE    P.dens2.x
+#define DUST_FADE    P.dens2.y
+#define SMOKE_FADE   P.dens2.z
+#define PUFF_COUNT   P.dens2.w
+
+#define PI 3.14159265358979
+#define TAU 6.28318530717959
+#define RHO_AIR 1.2
+#define GRAVITY 9.81
+
+// coeficientes de extinção (1/m) por unidade de densidade: os mesmos na sombra e no raymarch
+#define K_COND  0.085
+#define K_DUST  0.045
+#define K_SMOKE 0.07
+
+#define SAMPLE(t, p) textureLod(t, p, 0.0)
+#define LOAD(t, c) texelFetch(t, c, 0)
+
+// smoothstep que aceita borda invertida (em GLSL o nativo é indefinido se e0 >= e1)
+float sstep(float e0, float e1, float x) {
+	float t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+	return t * t * (3.0 - 2.0 * t);
+}
+
+float extinction(vec4 d) {
+	return d.x * K_COND + d.y * K_DUST + d.z * K_SMOKE;
+}
+
+#ifdef USE_NOISE
+// rgb = campo vetorial sem divergência · a = fbm escalar (textura periódica 64³)
+vec3 flow(vec3 w, float period, vec3 shift) {
+	return SAMPLE(noise_tex, w / period + shift).xyz * 2.0 - 1.0;
+}
+
+float noise_a(vec3 p) {
+	return SAMPLE(noise_tex, p).a;
+}
+#endif
+
+#ifdef USE_OBST
+// Mapa de obstáculos: uma altura (m) por coluna da grade. Sólido abaixo dela.
+float obst_height(vec3 w) {
+	return SAMPLE(obst_tex, (w.xz - BOX_MIN.xz) / BOX_SIZE.xz).r;
+}
+
+bool solid_at(vec3 w) {
+	return w.y < obst_height(w);
+}
+#endif
+
+// ----------------------------------------------------------------------
+// Modelo analítico do vórtice (docs/FISICA.md, seção "Campo alvo")
+// ----------------------------------------------------------------------
+
+// Perfil tangencial de Vatistas (n = 2), normalizado: vale 1 em rho = 1.
+// Rotação de corpo rígido no núcleo, vórtice potencial (1/r) fora.
+float vatistas(float rho) {
+	float r2 = rho * rho;
+	return 1.41421356 * rho / sqrt(1.0 + r2 * r2);
+}
+
+// Déficit de pressão do equilíbrio ciclostrófico desse perfil, dividido por rho_ar·V²:
+// integral de v²/r de rho até o infinito = pi/2 - atan(rho²). No eixo vale pi/2.
+float vatistas_deficit(float rho) {
+	return PI * 0.5 - atan(rho * rho);
+}
+
+// Camada limite: o vento cai a zero no chão, tem o máximo a poucos metros dele (o
+// "nariz" do perfil medido em tornados) e acima disso vale ALOFT do máximo. Normalizado
+// para o pico valer 1: VMAX é o vento máximo junto ao chão, que é o que a escala EF mede.
+#define ALOFT 0.8837
+float boundary_layer(float z) {
+	float s = z / BL_DELTA;
+	return (1.0 - exp(-s)) * (1.0 + 0.4 * exp(-s * 0.25)) / 1.1316;
+}
+
+// Perfil logarítmico do vento reto (furacão), relativo ao valor a 10 m.
+float log_profile(float z) {
+	return log(max(z, ROUGH_Z0 * 1.5) / ROUGH_Z0) / log(10.0 / ROUGH_Z0);
+}
+
+// Vento alvo (m/s) num ponto do mundo, em relação ao chão.
+//   pdef = déficit de pressão (Pa, positivo no núcleo)
+//   rho  = distância ao eixo em raios do núcleo
+vec3 target_wind(vec3 p, out float pdef, out float rho) {
+	float z = max(p.y, 0.0);
+	pdef = 0.0;
+	rho = 1.0e3;
+
+	// vento ambiente com perfil logarítmico: o único componente no modo furacão
+	vec3 v = AMBIENT * log_profile(z);
+	if (MODE > 0.5) {
+		return v * INTENSITY;
+	}
+
+	vec2 c = CENTER.xz + TILT * z;
+	vec2 d = p.xz - c;
+	float r = length(d) + 1.0e-4;
+	vec2 er = d / r;
+	vec2 et = vec2(er.y, -er.x) * HAND;
+	float R = CORE_R0 * (1.0 + WIDEN * z);
+	rho = r / R;
+	float g = boundary_layer(z);
+
+	// tangencial
+	float vt = VMAX * g * vatistas(rho);
+
+	// influxo radial e subida: par que satisfaz a continuidade (ver docs/FISICA.md)
+	float zeta = z / INFLOW_Z;
+	float z2 = 1.0 + zeta * zeta;
+	float fz = zeta * zeta / z2;
+	float dfz = 2.0 * zeta / (z2 * z2) / 0.649519;
+	float q = 1.0 / (1.0 + rho * rho);
+	float ur = -UR_MAX * 2.0 * rho * q * dfz;
+	float w = 6.158403 * (INFLOW_Z / R) * UR_MAX * fz * q * q;
+	// duas células: o ar desce pelo eixo e sobe num anel em volta
+	w *= 1.0 - TWO_CELL * 2.0 * exp(-rho * rho * 4.0);
+
+	// a pressão é imposta de cima: não varia através da camada limite
+	// (e quem a define é o vento de cima, ALOFT · VMAX)
+	pdef = RHO_AIR * ALOFT * ALOFT * VMAX * VMAX * vatistas_deficit(rho);
+
+	vec2 h = er * ur + et * vt;
+
+	// subvórtices de sucção: giram em volta do eixo a meia velocidade tangencial
+	int count = int(SUB_COUNT + 0.5);
+	for (int k = 0; k < count; k++) {
+		float a = SUB_PHASE + TAU * float(k) / float(count);
+		vec2 sc = c + vec2(cos(a), sin(a)) * R * SUB_ORBIT;
+		vec2 sd = p.xz - sc;
+		float sr = length(sd) + 1.0e-4;
+		float srho = sr / (R * 0.22);
+		float sv = SUB_STRENGTH * VMAX * g;
+		h += vec2(sd.y, -sd.x) / sr * HAND * sv * vatistas(srho);
+		pdef += RHO_AIR * ALOFT * ALOFT * SUB_STRENGTH * SUB_STRENGTH * VMAX * VMAX * vatistas_deficit(srho);
+	}
+
+	// o vórtice anda com a tempestade: perto do eixo o ar leva a translação junto
+	vec3 carried = TRANSLATION * exp(-rho * rho / 36.0) * g;
+
+	v += vec3(h.x, w, h.y) + carried;
+	pdef *= INTENSITY * INTENSITY;
+	return v * INTENSITY;
+}
+
+// retrocesso RK2 em uvw; scale converte m/s em uvw por passo
+vec3 backtrace(sampler3D vel_field, vec3 uvw, vec3 scale) {
+	vec3 v1 = SAMPLE(vel_field, uvw).xyz;
+	vec3 v2 = SAMPLE(vel_field, uvw - v1 * scale * 0.5).xyz;
+	return uvw - v2 * scale;
+}

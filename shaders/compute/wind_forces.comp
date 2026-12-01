@@ -1,0 +1,64 @@
+// Forças: relaxamento para o campo alvo (modelo analítico do vórtice), rajadas e
+// turbulência, arrasto do chão e dos obstáculos.
+//   saída: xyz velocidade (m/s) · w = déficit de pressão do modelo (kPa)
+//
+// O relaxamento é o "nudging" da meteorologia: dv/dt = (alvo - v) / tau. Perto do eixo
+// tau é curto (o vórtice é imposto); longe dele é longo e quem manda é o solver
+// (advecção, pressão, obstáculos, turbulência).
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(set = 0, binding = 1) uniform sampler3D vel_tex;    // vel[1] (advectada)
+layout(set = 0, binding = 2) uniform sampler3D noise_tex;
+layout(set = 0, binding = 3) uniform sampler2D obst_tex;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image3D dst;   // vel[0]
+
+#define USE_NOISE
+#define USE_OBST
+#include "inc/wind_common.glslinc"
+
+void main() {
+	ivec3 c = ivec3(gl_GlobalInvocationID);
+	ivec3 N = imageSize(dst);
+	if (any(greaterThanEqual(c, N))) return;
+	vec3 uvw = (vec3(c) + 0.5) / vec3(N);
+	vec3 w = uvw * BOX_SIZE + BOX_MIN;
+	float h = BOX_SIZE.x / float(N.x);
+
+	float pdef;
+	float rho;
+	vec3 target = target_wind(w, pdef, rho);
+
+	if (solid_at(w)) {
+		imageStore(dst, c, vec4(0.0, 0.0, 0.0, pdef * 0.001));
+		return;
+	}
+
+	vec3 v = LOAD(vel_tex, c).xyz;
+
+	// rajadas: o alvo respira no tempo e no espaço (redemoinhos de dezenas de metros)
+	float gust = noise_a(w / 190.0 + vec3(TIME * 0.021, 0.3, TIME * 0.017)) - 0.5;
+	target *= 1.0 + gust * 2.0 * GUST;
+
+	float rate = NUDGE * (0.25 + 0.75 * exp(-rho * rho / 16.0));
+	if (MODE > 0.5) rate = NUDGE * 0.5;
+	v += (target - v) * (1.0 - exp(-rate * DT));
+
+	// turbulência: aceleração proporcional à velocidade local, em duas escalas
+	float speed = length(v);
+	vec3 turb = flow(w, 46.0, vec3(TIME * 0.05, TIME * 0.031, TIME * -0.043))
+		+ flow(w.zxy, 17.0, vec3(TIME * -0.11, TIME * 0.07, TIME * 0.09)) * 0.6;
+	v += turb * TURBULENCE * speed * DT;
+
+	// arrasto: a primeira célula sobre o chão e as células coladas num obstáculo perdem
+	// quantidade de movimento (lei de parede grosseira)
+	float oh = obst_height(w);
+	float wall = max(obst_height(w + vec3(h, 0.0, 0.0)), max(obst_height(w - vec3(h, 0.0, 0.0)),
+		max(obst_height(w + vec3(0.0, 0.0, h)), obst_height(w - vec3(0.0, 0.0, h)))));
+	float near_ground = c.y == 0 ? 0.5 : 0.0;
+	float near_roof = (oh > 0.1 && w.y - oh < h) ? 1.0 : 0.0;
+	float near_wall = (wall > w.y) ? 1.0 : 0.0;
+	float drag = GROUND_DRAG * max(near_ground, max(near_roof, near_wall));
+	v *= exp(-drag * DT);
+
+	imageStore(dst, c, vec4(v, pdef * 0.001));
+}

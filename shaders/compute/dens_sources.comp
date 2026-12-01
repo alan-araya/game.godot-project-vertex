@@ -1,0 +1,84 @@
+// Fontes e sumidouros das densidades.
+//
+//  condensado: o funil visível de um tornado é a superfície onde a pressão cai até a
+//    pressão da base da nuvem (o ar úmido que entra no núcleo expande, esfria e
+//    condensa). Em equilíbrio hidrostático isso é
+//        déficit(r, z) >= rho · g · (z_base - z)
+//    O condensado relaxa para esse equilíbrio (rápido para formar, devagar para
+//    evaporar) e é carregado e rasgado pelo vento.
+//
+//  poeira: levantada do chão onde o vento passa do limiar; o fluxo de saltação
+//    cresce com o cubo da velocidade (Bagnold), aqui u²·(u - u_t).
+//
+//  pó de destroço: baforadas injetadas quando uma peça se solta (puff[]).
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(set = 0, binding = 1) uniform sampler3D dens_tex;   // dens[1]
+layout(set = 0, binding = 2) uniform sampler3D vel_tex;    // vel[0]
+layout(set = 0, binding = 3) uniform sampler3D noise_tex;
+layout(set = 0, binding = 4) uniform sampler2D obst_tex;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image3D dst;   // dens[0]
+
+#define USE_NOISE
+#define USE_OBST
+#include "inc/wind_common.glslinc"
+
+void main() {
+	ivec3 c = ivec3(gl_GlobalInvocationID);
+	ivec3 N = imageSize(dst);
+	if (any(greaterThanEqual(c, N))) return;
+	vec3 uvw = (vec3(c) + 0.5) / vec3(N);
+	vec3 w = uvw * BOX_SIZE + BOX_MIN;
+	float h = BOX_SIZE.x / float(N.x);
+
+	if (solid_at(w)) {
+		imageStore(dst, c, vec4(0.0));
+		return;
+	}
+
+	vec4 d = LOAD(dens_tex, c);
+	vec4 vl = LOAD(vel_tex, c);
+	float speed = length(vl.xyz);
+
+	// ---- condensado ----------------------------------------------------
+	float pdef = vl.w * 1000.0;
+	float need = RHO_AIR * GRAVITY * max(CLOUD_BASE - w.y, 0.0);
+	// a borda do funil não é lisa: umidade irregular desloca a superfície
+	float ragged = (noise_a(w / 37.0 + vec3(TIME * 0.05, -TIME * 0.11, TIME * 0.04)) - 0.5) * 0.5
+		+ (noise_a(w / 11.0 + vec3(-TIME * 0.09, -TIME * 0.21, 0.4)) - 0.5) * 0.3;
+	float excess = pdef / max(need, 1.0) - 1.0 + ragged;
+	float q_eq = sstep(0.0, 0.3, excess);
+	float cond_rate = q_eq > d.r ? COND_RATE : COND_FADE;
+	d.r += (q_eq - d.r) * (1.0 - exp(-cond_rate * DT));
+
+	// ---- poeira ----------------------------------------------------------
+	float oh = obst_height(w);
+	bool on_surface = c.y == 0 || (oh > 0.1 && w.y - oh < h);
+	if (on_surface) {
+		float u = length(vl.xz);
+		float lift = max(u - DUST_WIND, 0.0) * u * u / (DUST_WIND * DUST_WIND * DUST_WIND);
+		float patchy = noise_a(w / 23.0 + vec3(0.0, TIME * 0.03, 0.0)) * 1.4 + 0.2;
+		d.g += DUST_RATE * min(lift, 8.0) * patchy * DT;
+	}
+	d.g *= exp(-DUST_FADE * DT);
+	d.g = min(d.g, 4.0);
+
+	// ---- pó de destroço ----------------------------------------------------
+	int count = int(PUFF_COUNT + 0.5);
+	for (int i = 0; i < count; i++) {
+		vec3 rel = w - P.puff[i].xyz;
+		d.b += P.puff[i].w * exp(-dot(rel, rel) / 9.0);
+	}
+	d.b *= exp(-SMOKE_FADE * DT);
+	d.b = min(d.b, 4.0);
+
+	// esponja nas faces laterais abertas: o que chega na borda sai de cena
+	float edge = min(min(uvw.x, 1.0 - uvw.x), min(uvw.z, 1.0 - uvw.z));
+	float keep = sstep(0.0, 0.04, edge);
+	d.g *= mix(1.0 - 2.0 * DT, 1.0, keep);
+	d.b *= mix(1.0 - 2.0 * DT, 1.0, keep);
+
+	// a = extinção total (1/m): o raymarch e a sombra leem um canal só
+	d.a = extinction(d);
+	imageStore(dst, c, max(d, vec4(0.0)));
+}

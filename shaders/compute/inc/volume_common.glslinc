@@ -1,0 +1,42 @@
+// Bloco comum do raymarch e da composição (binding 0).
+// Espelho em WindVolumeEffect._pack_params (std140, só vec4).
+
+layout(set = 0, binding = 0, std140) uniform VolumeParams {
+	vec4 eye;        // xyz posição da câmera · w = plano próximo
+	vec4 cam_x;      // direita × tan(fov_x / 2) · w = plano distante
+	vec4 cam_y;      // cima × tan(fov_y / 2) · w = quadro (0..63)
+	vec4 cam_z;      // frente · w = passos do raymarch
+	vec4 box_min;    // xyz · w = base da nuvem (m)
+	vec4 box_size;   // xyz · w = topo do volume desenhado (m)
+	vec4 sun_dir;    // xyz · w = intensidade do sol
+	vec4 sun_color;  // rgb · w = intensidade do céu
+	vec4 sky_color;  // rgb luz difusa do céu · w = filtro temporal
+	vec4 center;     // xyz centro do vórtice no chão · w = raio do núcleo R0
+	vec4 vortex;     // vmax, alargamento por metro, inclinação x, inclinação z
+	vec4 look;       // ganho de densidade, densidade da camada de nuvem, tempo, intensidade do vórtice
+	vec4 sizes;      // largura e altura do alvo do raymarch · largura e altura da tela
+	vec4 fog;        // rgb cor da névoa do horizonte · w = raio do volume desenhado (m)
+	vec4 sub;        // subvórtices: quantidade, fase, raio da órbita / R, força / vmax
+	vec4 post;       // vinheta, grão, clarão do relâmpago (0..1), modo (0 tornado, 1 furacão)
+} V;
+
+#define CLOUD_BASE   V.box_min.w
+#define RENDER_TOP   V.box_size.w
+#define DENS_GAIN    V.look.x
+#define DECK_DENSITY V.look.y
+#define VTIME        V.look.z
+#define VINTENSITY   V.look.w
+#define HISTORY      V.sky_color.w
+
+#define PI 3.14159265358979
+#define TAU 6.28318530717959
+#define RHO_AIR 1.2
+#define GRAVITY 9.81
+#define K_COND  0.085
+#define K_DUST  0.045
+#define K_SMOKE 0.07
+
+float sstep(float e0, float e1, float x) {
+	float t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+	return t * t * (3.0 - 2.0 * t);
+}

@@ -1,0 +1,45 @@
+// Divergência e máscara de sólido, gravadas uma vez e lidas pelo Jacobi inteiro.
+//   rhs: r divergência · g máscara de sólido em bits (1 = esta célula;
+//        2, 4, 8, 16, 32, 64 = vizinhos x-, x+, y-, y+, z-, z+)
+//   prs: pressão inicial do Jacobi (a do passo anterior é um bom chute)
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(set = 0, binding = 1) uniform sampler3D vel_tex;    // vel[1]
+layout(set = 0, binding = 2) uniform sampler3D prs_tex;    // prs[0] (passo anterior)
+layout(set = 0, binding = 3) uniform sampler2D obst_tex;
+layout(set = 0, binding = 4, r32f) uniform writeonly image3D prs_dst;   // prs[1]
+layout(set = 0, binding = 5, rg32f) uniform writeonly image3D rhs_dst;
+
+#define USE_OBST
+#include "inc/wind_common.glslinc"
+
+void main() {
+	ivec3 c = ivec3(gl_GlobalInvocationID);
+	ivec3 N = imageSize(rhs_dst);
+	if (any(greaterThanEqual(c, N))) return;
+	ivec3 top = N - 1;
+	float h = BOX_SIZE.x / float(N.x);
+	vec3 w = (vec3(c) + 0.5) / vec3(N) * BOX_SIZE + BOX_MIN;
+
+	bool solid = solid_at(w);
+	int mask = solid ? 1 : 0;
+
+	// fluxo pelos 6 vizinhos: zero se o vizinho é sólido
+	const ivec3 DIRS[6] = ivec3[](ivec3(-1, 0, 0), ivec3(1, 0, 0), ivec3(0, -1, 0), ivec3(0, 1, 0), ivec3(0, 0, -1), ivec3(0, 0, 1));
+	float flux[6];
+	for (int i = 0; i < 6; i++) {
+		ivec3 o = DIRS[i];
+		ivec3 n = c + o;
+		bool blocked = solid_at(w + vec3(o) * h);
+		flux[i] = blocked ? 0.0 : dot(LOAD(vel_tex, clamp(n, ivec3(0), top)).xyz, vec3(abs(o)));
+		// para o Jacobi, vizinho fora da grade = a própria célula
+		bool inside = all(greaterThanEqual(n, ivec3(0))) && all(lessThanEqual(n, top));
+		if (inside ? blocked : solid) mask |= 2 << i;
+	}
+
+	float floor_v = c.y == 0 ? 0.0 : flux[2];
+	float div = (flux[1] - flux[0] + flux[3] - floor_v + flux[5] - flux[4]) / (2.0 * h);
+
+	imageStore(rhs_dst, c, vec4(div, float(mask), 0.0, 0.0));
+	imageStore(prs_dst, c, vec4(LOAD(prs_tex, c).x * 0.96, 0.0, 0.0, 0.0));
+}

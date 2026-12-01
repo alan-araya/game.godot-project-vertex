@@ -1,0 +1,27 @@
+// Composição do volume sobre a cena, direto no buffer de cor HDR (antes do glow e
+// do tone mapping do Godot): fundo × transmissão + luz do volume, vinheta e grão.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 1) uniform sampler2D scene_tex;   // cópia da cena
+layout(set = 0, binding = 2) uniform sampler2D vol_tex;     // raymarch filtrado
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D dst;   // cor da cena
+
+#include "inc/volume_common.glslinc"
+
+void main() {
+	ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 size = imageSize(dst);
+	if (any(greaterThanEqual(c, size))) return;
+
+	vec2 uv = (vec2(c) + 0.5) / vec2(size);
+	vec4 vol = textureLod(vol_tex, uv, 0.0);
+	vec3 hdr = texelFetch(scene_tex, c, 0).rgb * vol.a + vol.rgb;
+
+	vec2 centered = uv - 0.5;
+	hdr *= 1.0 - dot(centered, centered) * V.post.x * 1.6;
+
+	float grain = fract(sin(dot(uv + fract(VTIME), vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
+	hdr += (hdr + 0.02) * grain * V.post.y * 4.0;
+
+	imageStore(dst, c, vec4(max(hdr, vec3(0.0)), 1.0));
+}
