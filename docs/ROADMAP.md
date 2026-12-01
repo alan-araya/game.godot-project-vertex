@@ -12,7 +12,73 @@ Estado em 01/12/2026: primeira versão jogável. O que já existe está em [FISI
 - Modo furacão (vento reto), presets EF0–EF5 autocalibrados, tornado dirigível.
 - 45 verificações sem GPU + autoteste da GPU.
 
-## Próximo: destruição mais fina (o "engine de destruição")
+## Fases até o MVP
+
+A fase 1 é o que está em "Feito". O MVP é a fase 5 fechada: um executável que alguém abre, escolhe a
+tempestade e vê um tornado crível destruir um vilarejo crível, a 60 fps na RTX 4060, com som.
+
+Cada fase termina com: testes sem GPU e `--selftest` passando, medição de desempenho no preset `high`,
+imagens novas em `docs/media/`, documentação atualizada e um commit.
+
+### Fase 2: imagem (árvores, luz, materiais) · feita em 01/12/2026
+
+Imagens: [rua antes](media/fase2-rua-calma.png), [rua com o tornado](media/fase2-rua-tornado.png),
+[vilarejo](media/fase2-vilarejo.png), [árvores](media/fase2-arvores.png).
+
+- **Árvores**: malha gerada em código (`TreeBuilder`): tronco cônico com raízes, dois níveis de galhos,
+  folhagem em tufos recortados no shader. Quatro espécies (carvalho, álamo, conífera, arbusto), três
+  malhas por espécie reusadas, 1,0 a 3,2 mil triângulos cada. Balançam com o vento da simulação
+  (verga, galhos com fase própria, tremor das folhas). A física não mudou: um corpo rígido só, mesmas
+  formas de colisão e fórmulas; o arbusto é a mesma árvore com 38% da altura.
+- **Luz**: céu de tempestade em shader próprio (zênite ardósia, faixa clara e quente do lado do sol),
+  sol baixo com 4 cascatas de sombra até 340 m, ambiente meio céu, meio cor fixa. **Sombra do funil e
+  da nuvem de detritos** no chão, nas casas e nas árvores, lida da `shadow_tex` da simulação (uniform
+  global `wind_shadow`), encadeando três leituras ao longo do raio do sol (alcance de ~330 m).
+- **Materiais procedurais**: ripas de revestimento com rodapé, telha asfáltica em fiadas (verso de
+  OSB), concreto, tijolo, madeira (cerca de ripas recortada no shader, poste, caixote), casca. Chão sem
+  repetição visível (camadas de ruído em escalas e giros que não coincidem), com falhas de terra,
+  trilhas, acostamento irregular, trincas e trilhas de roda no asfalto.
+- **Casas**: janelas com moldura, travessas, vidro e cortina; porta almofadada; patamar, degrau e
+  cobertura de entrada; venezianas; guarnição de canto; testeira, calha, tabeira e cumeeira; janelinha
+  do sótão; capa da chaminé. Tudo enfeite sem colisão preso à peça (voa com ela).
+- **Custo** (preset `high`, 1600×900, RTX 4060 Laptop, tornado sobre o vilarejo, 12 janelas de 5 s
+  alternando com a base): 102,7 → 94,4 fps na média (−8%), 99,3 → 92,6 na mediana (−7%).
+
+Ficou de fora:
+
+- Sombra analítica do funil **acima** da caixa (128 a 220 m): com o sol a 19° ela cai a mais de 370 m
+  do tornado, fora do vilarejo. A camada de nuvem também não sombreia a cena (o sol entra por baixo dela).
+- Carros, móveis e lixeiras continuam caixas de cor lisa (agora com `paint.gdshader`, que recebe a
+  sombra do volume). Sem modelos melhores.
+- SSIL e SDFGI: medidos (−12% e −25% de fps) e deixados desligados.
+- A folhagem não recebe sombra projetada (`shadows_disabled`): em tufos de 80 faces a sombra própria
+  aparecia facetada. Ela projeta sombra normalmente.
+- De muito perto o chão é borrado: o ruído de 64³ não tem detalhe de folha de grama. Grama 3D segue
+  no item "Imagem e som".
+- O céu é estático (sem nuvens que andam além da camada do raymarch).
+
+### Fase 3: destruição fina
+
+- Painel solto quebra em tábuas ao bater com força (pré-fraturado, trocado na hora), soltando lascas.
+- Árvore quebra no tronco (o toco fica) além de desenraizar; galhos saem antes.
+- Detrito rápido danifica o que ainda está preso (o "míssil de vento").
+- Vidro das janelas estilhaça antes de a parede cair.
+- Verificações novas em `tools/run_tests.gd` para cada regra de quebra.
+
+### Fase 4: atmosfera, som e controle
+
+- Chuva e granizo levados pelo vento, relâmpago com raio visível, poeira mais densa na base do funil.
+- Som: rugido do tornado por distância, vento, madeira quebrando, trovão.
+- Painel de ajustes ao vivo (os `TUNABLES` já declarados) e tela inicial para escolher a tempestade.
+- Cabos entre os postes, que arrebentam.
+
+### Fase 5: otimização e fechamento do MVP
+
+- Medir e cortar: custo do solver, do raymarch, das sombras e da física; teto de 16,6 ms no `high`.
+- Escolha automática do preset pela GPU; qualidade degradando sem travar.
+- Exportação para Windows, README com imagens novas, lista do que ficou de fora.
+
+## Depois do MVP: destruição mais fina (o "engine de destruição")
 
 1. **Peças que quebram ao bater.** Hoje um painel solto fica inteiro para sempre. Passo seguinte:
    ao colidir acima de um impulso limite, trocar o painel por 3 a 6 tábuas (pré-fraturadas na criação,
@@ -43,11 +109,12 @@ Estado em 01/12/2026: primeira versão jogável. O que já existe está em [FISI
 
 ## Imagem e som
 
-- Texturas PBR para chão, madeira, telha e asfalto (MaterialCraft) e modelos melhores de casa, carro e
-  árvore (Blender ou TextureCraft). Hoje é tudo caixa com cor lisa.
+- Modelos melhores de carro e de móveis (Blender ou TextureCraft): continuam caixas de cor lisa. As
+  casas e as árvores ganharam materiais e malhas procedurais na fase 2; texturas PBR de arquivo
+  (MaterialCraft) só se o procedural não bastar.
 - Chuva e granizo, relâmpago com raio visível, cabos entre os postes, grama 3D deitando com o vento.
 - Som: rugido do tornado por distância, madeira quebrando, sirene (SoundCraft). Não existe áudio ainda.
-- Sombra do funil sobre o chão (hoje o volume não projeta sombra na cena).
+- Sombra do funil acima da caixa da simulação (a de dentro da caixa já chega ao chão desde a fase 2).
 - Painel de ajustes ao vivo (`TUNABLES` já estão declarados em `WindSim` e `WindVolumeEffect`).
 
 ## Ciência a conferir

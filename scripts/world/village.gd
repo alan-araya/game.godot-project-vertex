@@ -33,6 +33,21 @@ const HOUSE_COLORS: Array[Color] = [
 const ROOF_COLORS: Array[Color] = [
 	Color(0.2, 0.2, 0.22), Color(0.33, 0.2, 0.16), Color(0.25, 0.27, 0.3), Color(0.3, 0.3, 0.26), Color(0.4, 0.24, 0.2),
 ]
+const TRIM_COLORS: Array[Color] = [
+	Color(0.9, 0.9, 0.86), Color(0.9, 0.9, 0.86), Color(0.86, 0.82, 0.72), Color(0.3, 0.3, 0.31),
+]
+const DOOR_COLORS: Array[Color] = [
+	Color(0.36, 0.13, 0.1), Color(0.14, 0.22, 0.3), Color(0.16, 0.25, 0.17), Color(0.3, 0.2, 0.13), Color(0.12, 0.12, 0.13),
+]
+const SH_PAINT := preload("res://shaders/spatial/paint.gdshader")
+const SH_SIDING := preload("res://shaders/spatial/siding.gdshader")
+const SH_SHINGLES := preload("res://shaders/spatial/shingles.gdshader")
+const SH_MASONRY := preload("res://shaders/spatial/masonry.gdshader")
+const SH_WOOD := preload("res://shaders/spatial/wood.gdshader")
+const SH_OPENING := preload("res://shaders/spatial/opening.gdshader")
+const SH_LEAF := preload("res://shaders/spatial/tree.gdshader")
+const SH_BARK := preload("res://shaders/spatial/bark.gdshader")
+
 const CAR_COLORS: Array[Color] = [
 	Color(0.7, 0.1, 0.08), Color(0.12, 0.2, 0.5), Color(0.8, 0.8, 0.82), Color(0.1, 0.1, 0.11), Color(0.85, 0.7, 0.1), Color(0.2, 0.4, 0.25),
 ]
@@ -45,7 +60,14 @@ var _rng := RandomNumberGenerator.new()
 var _cube: BoxMesh
 var _materials: Dictionary = {}
 var _footprints: Array[Rect2] = []
-var _tree_shader: Shader = preload("res://shaders/spatial/tree.gdshader")
+## Só para a aparência (espécie, enfeites, tons). O `_rng` continua sendo consumido
+## exatamente como na fase 1, então o traçado do vilarejo, as massas e os ventos de
+## falha não mudam quando a imagem muda.
+var _vis := RandomNumberGenerator.new()
+## As árvores têm o seu: mexer nos enfeites das casas não troca as espécies de lugar.
+var _tree_vis := RandomNumberGenerator.new()
+var _leaf_material: ShaderMaterial
+var _bark_material: ShaderMaterial
 var counts := {"casas": 0, "arvores": 0, "cercas": 0, "carros": 0, "postes": 0, "objetos": 0, "pecas": 0}
 
 
@@ -54,6 +76,8 @@ func build(p_manager: DebrisManager, p_detail: int, p_seed: int) -> void:
 	detail = clampi(p_detail, 1, 2)
 	seed_value = p_seed
 	_rng.seed = p_seed
+	_vis.seed = p_seed * 7919 + 13
+	_tree_vis.seed = p_seed * 104729 + 71
 	_cube = BoxMesh.new()
 	_cube.size = Vector3.ONE
 	_footprints.clear()
@@ -99,37 +123,70 @@ func rebuild() -> void:
 
 # ---- materiais ---------------------------------------------------------------
 
-func _material(color: Color, roughness: float = 0.85, metallic: float = 0.0) -> StandardMaterial3D:
-	var key := "%s|%.2f|%.2f" % [color.to_html(), roughness, metallic]
+## Um material por (shader, parâmetros): peças iguais dividem o mesmo e o Godot as
+## instancia. O que varia de peça para peça vai em uniform de instância (`piece_seed`).
+func _shader_mat(shader: Shader, params: Dictionary) -> ShaderMaterial:
+	var key := shader.resource_path + str(params)
 	if _materials.has(key):
 		return _materials[key]
-	var m := StandardMaterial3D.new()
-	m.albedo_color = color
-	m.roughness = roughness
-	m.metallic = metallic
+	var m := ShaderMaterial.new()
+	m.shader = shader
+	for name: String in params:
+		m.set_shader_parameter(name, params[name])
 	_materials[key] = m
 	return m
+
+
+## Cor lisa (carro, móvel, guarnição).
+func _material(color: Color, roughness: float = 0.85, metallic: float = 0.0) -> ShaderMaterial:
+	return _shader_mat(SH_PAINT, {"base_color": color, "roughness": snappedf(roughness, 0.01), "metallic": metallic})
+
+
+## Semente por peça para os shaders descasarem o padrão entre painéis iguais.
+func _seed_meshes(body: Node3D) -> void:
+	for child in body.get_children():
+		if child is MeshInstance3D:
+			(child as MeshInstance3D).set_instance_shader_parameter(&"piece_seed", _vis.randf())
 
 
 func _vary(v: float) -> float:
 	return v * _rng.randf_range(0.9, 1.1)
 
 
-func _box_piece(parent: Node3D, xform: Transform3D, size: Vector3, mass: float, color: Color, kind: Piece.Kind) -> Piece:
-	var piece := Piece.make_box(parent, xform, size, mass, _material(color), kind, _cube)
+func _box_piece(parent: Node3D, xform: Transform3D, size: Vector3, mass: float, color: Color, kind: Piece.Kind, material: Material = null) -> Piece:
+	var piece := Piece.make_box(parent, xform, size, mass, material if material != null else _material(color), kind, _cube)
 	piece.color = color
+	_seed_meshes(piece.body)
 	counts.pecas += 1
 	return piece
 
 
-## Enfeite sem física preso a uma peça (janela, porta, roda).
-func _decor(body: Node3D, local: Transform3D, size: Vector3, color: Color, roughness: float = 0.5) -> void:
+## Enfeite sem física preso a uma peça (janela, porta, roda): voa junto com ela.
+func _decor(body: Node3D, local: Transform3D, size: Vector3, color: Color, roughness: float = 0.5) -> MeshInstance3D:
+	return _decor_mat(body, local, size, _material(color, roughness))
+
+
+func _decor_mat(body: Node3D, local: Transform3D, size: Vector3, material: Material) -> MeshInstance3D:
 	var mesh := MeshInstance3D.new()
 	mesh.mesh = _cube
-	mesh.material_override = _material(color, roughness)
+	mesh.material_override = material
 	mesh.transform = local.scaled_local(size)
 	mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mesh.set_instance_shader_parameter(&"piece_seed", _vis.randf())
 	body.add_child(mesh)
+	return mesh
+
+
+## Painéis da mesma parede (ou da mesma água) dividem a semente e sabem onde estão nela:
+## o padrão do shader passa de um para o outro sem emenda.
+func _continue_pattern(piece: Piece, seed_value_side: float, offset: Vector3) -> void:
+	var mesh := piece.body.get_child(1) as MeshInstance3D
+	mesh.set_instance_shader_parameter(&"piece_seed", seed_value_side)
+	mesh.set_instance_shader_parameter(&"piece_offset", offset)
+
+
+static func _at(x: float, y: float, z: float) -> Transform3D:
+	return Transform3D(Basis.IDENTITY, Vector3(x, y, z))
 
 
 func _claim(center: Vector3, size: Vector2, yaw: float) -> void:
@@ -176,7 +233,16 @@ func _house(pos: Vector3, yaw: float) -> void:
 	var quality := _rng.randf_range(0.9, 1.1)
 	var wall_color: Color = HOUSE_COLORS[_rng.randi() % HOUSE_COLORS.size()]
 	var roof_color: Color = ROOF_COLORS[_rng.randi() % ROOF_COLORS.size()]
-	var trim := Color(0.93, 0.93, 0.9)
+	var trim: Color = TRIM_COLORS[_vis.randi() % TRIM_COLORS.size()]
+	var door_color: Color = DOOR_COLORS[_vis.randi() % DOOR_COLORS.size()]
+	var shutters := _vis.randf() < 0.45
+	var wall_mat := _shader_mat(SH_SIDING, {"base_color": wall_color, "trim_color": trim})
+	# empena em tábuas em pé com mata-junta, um tom abaixo da parede
+	var gable_mat := _shader_mat(SH_SIDING, {"base_color": wall_color.darkened(0.07), "trim_color": trim, "vertical": true, "lap": 0.28, "skirt": 0.0})
+	var roof_mat := _shader_mat(SH_SHINGLES, {"base_color": roof_color})
+	var window_mat := _shader_mat(SH_OPENING, {"trim_color": trim})
+	var door_mat := _shader_mat(SH_OPENING, {"trim_color": trim, "leaf_color": door_color, "door": true})
+	var concrete := _shader_mat(SH_MASONRY, {"base_color": Color(0.5, 0.5, 0.48)})
 	var base := Transform3D(Basis(Vector3.UP, yaw), pos)
 
 	var root := Node3D.new()
@@ -199,7 +265,7 @@ func _house(pos: Vector3, yaw: float) -> void:
 	var slab_mesh := MeshInstance3D.new()
 	slab_mesh.mesh = _cube
 	slab_mesh.scale = slab_box.size
-	slab_mesh.material_override = _material(Color(0.5, 0.5, 0.48), 0.95)
+	slab_mesh.material_override = concrete
 	slab.add_child(slab_mesh)
 	root.add_child(slab)
 	slab.global_transform = base * Transform3D(Basis.IDENTITY, Vector3(0.0, 0.15, 0.0))
@@ -214,6 +280,7 @@ func _house(pos: Vector3, yaw: float) -> void:
 	]
 	var door_panel := _rng.randi_range(0, 2)
 	for side: Dictionary in sides:
+		var side_seed := _vis.randf()
 		var length: float = side.len
 		var n := 1 if detail == 1 else maxi(2, roundi(length / 2.7))
 		var pw := length / n
@@ -221,18 +288,31 @@ func _house(pos: Vector3, yaw: float) -> void:
 		for i in n:
 			var local := side_xf * Transform3D(Basis.IDENTITY, Vector3((i + 0.5) * pw - length * 0.5, floor_y + H * 0.5, 0.0))
 			var size := Vector3(pw, H, T)
-			var piece := _box_piece(root, base * local, size, pw * H * WALL_DENSITY, wall_color, Piece.Kind.WALL)
+			var piece := _box_piece(root, base * local, size, pw * H * WALL_DENSITY, wall_color, Piece.Kind.WALL, wall_mat)
 			piece.normal_local = Vector3(0, 0, 1)
 			piece.area = pw * H
 			piece.v_fail = _vary(V_WALL) * quality
 			piece.ground_w = 0.5
 			s.add(piece)
+			_continue_pattern(piece, side_seed, Vector3((i + 0.5) * pw, 0.0, 0.0))
+			var face := T * 0.5
 			# janela ou porta, do lado de fora do painel
 			if side.front and i == mini(door_panel, n - 1):
-				_decor(piece.body, Transform3D(Basis.IDENTITY, Vector3(0.0, -H * 0.5 + 1.05, T * 0.5 + 0.02)), Vector3(0.95, 2.1, 0.05), Color(0.32, 0.2, 0.14), 0.6)
-			elif pw > 1.6:
-				_decor(piece.body, Transform3D(Basis.IDENTITY, Vector3(0.0, 0.15, T * 0.5 + 0.02)), Vector3(minf(1.3, pw * 0.5), 1.15, 0.05), Color(0.1, 0.13, 0.17), 0.15)
-				_decor(piece.body, Transform3D(Basis.IDENTITY, Vector3(0.0, 0.15, T * 0.5 + 0.01)), Vector3(minf(1.3, pw * 0.5) + 0.16, 1.31, 0.04), trim, 0.7)
+				_decor_mat(piece.body, _at(0.0, -H * 0.5 + 1.08, face + 0.025), Vector3(1.08, 2.16, 0.07), door_mat)
+				_porch(piece.body, slab, local.origin.x, H, D, face, trim, roof_mat, concrete)
+			elif pw > 1.6 and (side.front or _vis.randf() < 0.8):
+				var ww := minf(1.3, pw * 0.5)
+				_decor_mat(piece.body, _at(0.0, 0.15, face + 0.025), Vector3(ww + 0.17, 1.42, 0.07), window_mat)
+				# peitoril
+				_decor(piece.body, _at(0.0, 0.15 - 0.735, face + 0.06), Vector3(ww + 0.33, 0.05, 0.14), trim, 0.7)
+				if shutters and pw > ww + 1.0:
+					for sx: float in [-1.0, 1.0]:
+						_decor(piece.body, _at(sx * (ww * 0.5 + 0.26), 0.15, face + 0.018), Vector3(0.3, 1.42, 0.036), door_color, 0.7)
+			# guarnição de canto: cobre o topo de madeira crua do painel da ponta
+			if side.len == W and (i == 0 or i == n - 1):
+				var cx := (-1.0 if i == 0 else 1.0) * pw * 0.5
+				_decor(piece.body, _at(cx - signf(cx) * 0.06, 0.0, face + 0.012), Vector3(0.12, H, 0.024), trim, 0.7)
+				_decor(piece.body, _at(cx + signf(cx) * 0.012, 0.0, 0.012), Vector3(0.024, H, T + 0.024), trim, 0.7)
 
 	# ---- parede interna (o "cômodo interno" que sobra por último) ----
 	var inner_len := D - 2.0 * T - 0.1
@@ -255,8 +335,11 @@ func _house(pos: Vector3, yaw: float) -> void:
 		prism.size = Vector3(D, rise, T)
 		var mesh := MeshInstance3D.new()
 		mesh.mesh = prism
-		mesh.material_override = _material(wall_color)
+		mesh.material_override = gable_mat
 		body.add_child(mesh)
+		_seed_meshes(body)
+		# janelinha do sótão
+		_decor_mat(body, _at(0.0, -rise * 0.12, T * 0.5 + 0.02), Vector3(0.62, minf(0.72, rise * 0.4), 0.06), window_mat)
 		var shape := CollisionShape3D.new()
 		var hull := ConvexPolygonShape3D.new()
 		hull.points = PackedVector3Array([
@@ -283,6 +366,7 @@ func _house(pos: Vector3, yaw: float) -> void:
 	for side: float in [-1.0, 1.0]:
 		# água que desce para +z (side = 1) ou -z (side = -1)
 		var tilt := Basis(Vector3.RIGHT, side * pitch)
+		var water_seed := _vis.randf()
 		for ix in nx:
 			for js in ns:
 				var pw := roof_len / nx
@@ -294,21 +378,38 @@ func _house(pos: Vector3, yaw: float) -> void:
 					floor_y + H + rise - sin(pitch) * along + RT * 0.5,
 					side * cos(pitch) * along)
 				var size := Vector3(pw, RT, ps)
-				var piece := _box_piece(root, base * Transform3D(tilt, local_pos), size, pw * ps * ROOF_DENSITY, roof_color.lerp(Color(0.5, 0.5, 0.5), _rng.randf() * 0.08), Piece.Kind.ROOF)
+				# (o sorteio do tom é da fase 1; a variação por painel agora é do shader)
+				var piece := _box_piece(root, base * Transform3D(tilt, local_pos), size, pw * ps * ROOF_DENSITY, roof_color.lerp(Color(0.5, 0.5, 0.5), _rng.randf() * 0.08), Piece.Kind.ROOF, roof_mat)
 				piece.normal_local = Vector3(0, 1, 0)
 				piece.area = pw * ps
 				piece.v_fail = _vary(V_ROOF) * quality
 				s.add(piece)
+				# a água desce para +z local de um lado da casa e para -z do outro
+				(piece.body.get_child(1) as MeshInstance3D).set_instance_shader_parameter(&"slope_dir", side)
+				_continue_pattern(piece, water_seed, Vector3((ix + 0.5) * pw, 0.0, side * along))
+				if js == ns - 1:
+					# beiral: testeira e calha
+					_decor(piece.body, _at(0.0, -0.05, side * (ps * 0.5 + 0.014)), Vector3(pw, 0.18, 0.028), trim, 0.7)
+					_decor(piece.body, _at(0.0, -0.07, side * (ps * 0.5 + 0.08)), Vector3(pw, 0.09, 0.11), Color(0.32, 0.33, 0.34), 0.45)
+				if js == 0:
+					# cumeeira
+					_decor(piece.body, _at(0.0, RT * 0.5 + 0.012, -side * (ps * 0.5 - 0.09)), Vector3(pw, 0.045, 0.22), roof_color.darkened(0.25), 0.9)
+				if ix == 0 or ix == nx - 1:
+					# tabeira na ponta do telhado, sobre a empena
+					var ex := (-1.0 if ix == 0 else 1.0) * (pw * 0.5 + 0.014)
+					_decor(piece.body, _at(ex, -0.05, 0.0), Vector3(0.028, 0.18, ps), trim, 0.7)
 
 	# ---- chaminé ----
 	if _rng.randf() < 0.6:
 		var cx := _rng.randf_range(-W * 0.3, W * 0.3)
 		var ch := rise + 1.3
-		var piece := _box_piece(root, base * Transform3D(Basis.IDENTITY, Vector3(cx, floor_y + H + ch * 0.5 + 0.3, D * 0.18)), Vector3(0.8, ch, 0.8), 0.64 * ch * 900.0, Color(0.5, 0.26, 0.2), Piece.Kind.CHIMNEY)
+		var piece := _box_piece(root, base * Transform3D(Basis.IDENTITY, Vector3(cx, floor_y + H + ch * 0.5 + 0.3, D * 0.18)), Vector3(0.8, ch, 0.8), 0.64 * ch * 900.0, Color(0.5, 0.26, 0.2), Piece.Kind.CHIMNEY,
+			_shader_mat(SH_MASONRY, {"base_color": Color(0.5, 0.26, 0.2), "bricks": true}))
 		piece.normal_local = Vector3(1, 0, 0)
 		piece.area = 0.8 * ch
 		piece.v_fail = _vary(V_CHIMNEY)
 		s.add(piece)
+		_decor_mat(piece.body, _at(0.0, ch * 0.5 + 0.04, 0.0), Vector3(0.96, 0.08, 0.96), concrete)
 
 	s.bond_touching(0.12, _house_bond)
 
@@ -330,6 +431,20 @@ func _house(pos: Vector3, yaw: float) -> void:
 		_car(base * Transform3D(Basis(Vector3.UP, PI * 0.5 + _rng.randf_range(-0.1, 0.1)), Vector3(W * 0.5 + 2.6, 0.0, D * 0.5 + 1.0)))
 
 
+## Entrada da casa: patamar e degrau de concreto (ficam com a fundação), e uma cobertura
+## com dois pilaretes presa ao painel da porta (voa com ele). `door_x` é a posição da
+## porta ao longo da fachada, no espaço da casa.
+func _porch(panel: Node3D, slab: Node3D, door_x: float, H: float, D: float, face: float, trim: Color, roof_mat: Material, concrete: Material) -> void:
+	# a fundação tem o centro a 0,15 m do chão
+	_decor_mat(slab, _at(door_x, -0.02, D * 0.5 + 0.15 + 0.6), Vector3(2.3, 0.26, 1.2), concrete)
+	_decor_mat(slab, _at(door_x, -0.085, D * 0.5 + 0.15 + 1.2 + 0.17), Vector3(1.5, 0.13, 0.34), concrete)
+	var tilt := Basis(Vector3.RIGHT, deg_to_rad(11.0))
+	_decor_mat(panel, Transform3D(tilt, Vector3(0.0, -H * 0.5 + 2.5, face + 0.62)), Vector3(2.2, 0.08, 1.3), roof_mat)
+	_decor(panel, _at(0.0, -H * 0.5 + 2.44, face + 1.2), Vector3(2.2, 0.14, 0.03), trim, 0.7)
+	for sx: float in [-1.0, 1.0]:
+		_decor(panel, _at(sx * 0.98, -H * 0.5 + 1.17, face + 1.12), Vector3(0.09, 2.42, 0.09), trim, 0.7)
+
+
 ## Móveis: caixas soltas dentro da casa. Só voam depois que as paredes se vão.
 func _furniture(root: Node3D, base: Transform3D, W: float, D: float, floor_y: float) -> void:
 	for i in _rng.randi_range(3, 6):
@@ -346,17 +461,28 @@ func _furniture(root: Node3D, base: Transform3D, W: float, D: float, floor_y: fl
 # ---- galpão e trailer ---------------------------------------------------------------
 
 ## Galpão leve: uma peça só. É o caso "MVP": descola inteiro e sai voando.
-func _shed(pos: Vector3, yaw: float, size: Vector3) -> void:
+func _shed(pos: Vector3, yaw: float, size: Vector3, trailer: bool = false) -> void:
 	var s := Structure.new()
 	s.name = "Galpao"
 	var color := Color(0.5, 0.2, 0.15) if _rng.randf() < 0.5 else Color(0.55, 0.57, 0.6)
-	var piece := _box_piece(self, Transform3D(Basis(Vector3.UP, yaw), pos + Vector3(0.0, size.y * 0.5, 0.0)), size, (size.x * size.y + size.y * size.z) * 2.0 * 22.0 + size.x * size.z * 20.0, color, Piece.Kind.SHED)
+	var piece := _box_piece(self, Transform3D(Basis(Vector3.UP, yaw), pos + Vector3(0.0, size.y * 0.5, 0.0)), size, (size.x * size.y + size.y * size.z) * 2.0 * 22.0 + size.x * size.z * 20.0, color, Piece.Kind.SHED,
+		_shader_mat(SH_SIDING, {"base_color": color, "mode": 1, "vertical": not trailer, "lap": 0.22 if trailer else 0.3, "skirt": 0.0}))
 	piece.normal_local = Vector3(0, 0, 1)
 	piece.area = maxf(size.x, size.z) * size.y
 	piece.v_fail = _vary(V_SHED)
 	piece.ground_w = 1.0
 	_decor(piece.body, Transform3D(Basis.IDENTITY, Vector3(0.0, size.y * 0.5 + 0.06, 0.0)), Vector3(size.x + 0.4, 0.12, size.z + 0.4), Color(0.3, 0.3, 0.32), 0.6)
-	_decor(piece.body, Transform3D(Basis.IDENTITY, Vector3(0.0, -size.y * 0.5 + 1.1, size.z * 0.5 + 0.02)), Vector3(1.8, 2.2, 0.05), Color(0.2, 0.16, 0.12), 0.7)
+	var trim := Color(0.86, 0.86, 0.82)
+	if trailer:
+		_decor_mat(piece.body, _at(-size.x * 0.22, -size.y * 0.5 + 1.1, size.z * 0.5 + 0.025), Vector3(1.0, 2.1, 0.07),
+			_shader_mat(SH_OPENING, {"trim_color": trim, "leaf_color": Color(0.8, 0.8, 0.78), "door": true}))
+		for wx: float in [-0.4, 0.08, 0.34]:
+			_decor_mat(piece.body, _at(size.x * wx, 0.25, size.z * 0.5 + 0.025), Vector3(1.2, 1.0, 0.07), _shader_mat(SH_OPENING, {"trim_color": trim}))
+	else:
+		# porta dupla de celeiro
+		_decor_mat(piece.body, _at(0.0, -size.y * 0.5 + 1.1, size.z * 0.5 + 0.03), Vector3(1.9, 2.2, 0.06),
+			_shader_mat(SH_WOOD, {"base_color": color.darkened(0.25).lerp(Color(0.3, 0.25, 0.2), 0.4), "planks": 0.19, "weather": 0.5}))
+		_decor(piece.body, _at(0.0, -size.y * 0.5 + 2.26, size.z * 0.5 + 0.04), Vector3(2.1, 0.12, 0.05), trim, 0.7)
 	s.add(piece)
 	s.center = pos + Vector3(0.0, size.y * 0.5, 0.0)
 	var r := maxf(size.x, size.z) * 0.5 + 5.0
@@ -369,7 +495,7 @@ func _shed(pos: Vector3, yaw: float, size: Vector3) -> void:
 
 
 func _trailer(pos: Vector3, yaw: float) -> void:
-	_shed(pos, yaw, Vector3(11.0, 2.9, 3.6))
+	_shed(pos, yaw, Vector3(11.0, 2.9, 3.6), true)
 
 
 # ---- cercas ----------------------------------------------------------------------------
@@ -393,9 +519,11 @@ func _fence_line(from: Vector3, to: Vector3, color: Color) -> void:
 	s.name = "Cerca"
 	s.center = (from + to) * 0.5 + Vector3(0.0, 0.6, 0.0)
 	var seg := length / n
+	# ripas em pé recortadas no shader; a peça continua sendo a caixa inteira
+	var fence_mat := _shader_mat(SH_WOOD, {"base_color": color, "pickets": 0.13, "weather": 0.25 if color.r > 0.6 else 0.6})
 	for i in n:
 		var at := from + dir * ((i + 0.5) * seg) + Vector3(0.0, 0.62, 0.0)
-		var piece := _box_piece(self, Transform3D(Basis(Vector3.UP, yaw), at), Vector3(seg - 0.04, 1.2, 0.06), seg * 1.2 * 14.0, color, Piece.Kind.FENCE)
+		var piece := _box_piece(self, Transform3D(Basis(Vector3.UP, yaw), at), Vector3(seg - 0.04, 1.2, 0.06), seg * 1.2 * 14.0, color, Piece.Kind.FENCE, fence_mat)
 		piece.normal_local = Vector3(0, 0, 1)
 		piece.area = seg * 1.2
 		piece.v_fail = _vary(V_FENCE)
@@ -427,9 +555,13 @@ func _pole(pos: Vector3) -> void:
 	cyl.height = h
 	cyl.radial_segments = 8
 	mesh.mesh = cyl
-	mesh.material_override = _material(Color(0.3, 0.22, 0.15), 0.9)
+	mesh.material_override = _shader_mat(SH_WOOD, {"base_color": Color(0.3, 0.22, 0.15), "weather": 0.55})
 	body.add_child(mesh)
-	_decor(body, Transform3D(Basis.IDENTITY, Vector3(0.0, h * 0.5 - 0.6, 0.0)), Vector3(2.2, 0.12, 0.12), Color(0.28, 0.2, 0.14), 0.9)
+	_seed_meshes(body)
+	_decor_mat(body, _at(0.0, h * 0.5 - 0.6, 0.0), Vector3(2.2, 0.12, 0.12), _shader_mat(SH_WOOD, {"base_color": Color(0.28, 0.2, 0.14), "weather": 0.55, "grain_long": true}))
+	# isoladores
+	for ix: float in [-0.95, -0.35, 0.35, 0.95]:
+		_decor(body, _at(ix, h * 0.5 - 0.47, 0.0), Vector3(0.07, 0.14, 0.07), Color(0.55, 0.6, 0.62), 0.3)
 	var shape := CollisionShape3D.new()
 	var box := BoxShape3D.new()
 	box.size = Vector3(0.28, h, 0.28)
@@ -514,53 +646,75 @@ func _trees() -> void:
 		placed += 1
 
 
-## Árvore: tronco + copa num corpo só, presa ao chão pela raiz. A copa balança no
-## shader lendo o vento da simulação; quando a carga passa do limite, desenraiza.
+## Árvore: tronco, galhos e copa num corpo só, preso ao chão pela raiz. A malha vem do
+## TreeBuilder (um punhado por espécie, reusado) e balança no shader lendo o vento da
+## simulação; quando a carga passa do limite, a árvore desenraiza inteira.
+##
+## A física é a da fase 1: mesmas formas de colisão (caixa do tronco + esfera da copa),
+## mesmas fórmulas de massa, área, `v_fail` e ponto de referência. Só o arbusto é novo:
+## é a mesma árvore com 38% da altura.
 func _tree(pos: Vector3) -> void:
 	var h := _rng.randf_range(7.0, 13.0)
-	var crown_r := h * _rng.randf_range(0.26, 0.34)
+	var crown_k := _rng.randf_range(0.26, 0.34)
+	# os três sorteios da cor da folha da fase 1 e os oito das bolas da copa antiga:
+	# consumidos para a sequência do `_rng` (e com ela o resto do vilarejo) não mudar
+	var tone := Vector3(_rng.randf(), _rng.randf(), _rng.randf())
+	for k in 8:
+		_rng.randf()
+
+	var pick := _tree_vis.randf()
+	var species := TreeBuilder.Species.OAK
+	if pick < 0.2:
+		species = TreeBuilder.Species.POPLAR
+	elif pick < 0.44:
+		species = TreeBuilder.Species.CONIFER
+	elif pick < 0.57:
+		species = TreeBuilder.Species.SHRUB
+		h *= 0.38
+	var crown_r := h * crown_k
 	var trunk_h := h - crown_r * 1.3
 	var trunk_r := 0.16 + h * 0.018
 	# origem do corpo no centro de massa (40% da altura)
 	var com := h * 0.4
 	var body := RigidBody3D.new()
 
-	var trunk := MeshInstance3D.new()
-	var cyl := CylinderMesh.new()
-	cyl.top_radius = trunk_r * 0.6
-	cyl.bottom_radius = trunk_r
-	cyl.height = trunk_h
-	cyl.radial_segments = 8
-	trunk.mesh = cyl
-	trunk.material_override = _material(Color(0.24, 0.17, 0.11), 0.95)
-	trunk.position = Vector3(0.0, trunk_h * 0.5 - com, 0.0)
-	body.add_child(trunk)
+	# cores naturais, pouco saturadas: verde-oliva a verde-escuro, conífera mais azulada
+	var leaf: Color
+	var bark := Color(0.25, 0.19, 0.14)
+	match species:
+		TreeBuilder.Species.CONIFER:
+			leaf = Color.from_hsv(lerpf(0.29, 0.38, tone.x), lerpf(0.3, 0.45, tone.y), lerpf(0.13, 0.2, tone.z))
+			bark = Color(0.22, 0.15, 0.11)
+		TreeBuilder.Species.POPLAR:
+			leaf = Color.from_hsv(lerpf(0.19, 0.27, tone.x), lerpf(0.38, 0.52, tone.y), lerpf(0.26, 0.36, tone.z))
+			bark = Color(0.36, 0.35, 0.31)
+		TreeBuilder.Species.SHRUB:
+			leaf = Color.from_hsv(lerpf(0.2, 0.33, tone.x), lerpf(0.35, 0.55, tone.y), lerpf(0.18, 0.3, tone.z))
+		_:
+			leaf = Color.from_hsv(lerpf(0.2, 0.3, tone.x), lerpf(0.4, 0.58, tone.y), lerpf(0.18, 0.3, tone.z))
+	if _leaf_material == null:
+		_leaf_material = ShaderMaterial.new()
+		_leaf_material.shader = SH_LEAF
+		_bark_material = ShaderMaterial.new()
+		_bark_material.shader = SH_BARK
 
-	var leaf := Color.from_hsv(_rng.randf_range(0.22, 0.32), _rng.randf_range(0.5, 0.7), _rng.randf_range(0.22, 0.4))
-	var crown_mat := ShaderMaterial.new()
-	crown_mat.shader = _tree_shader
-	crown_mat.set_shader_parameter("leaf_color", leaf)
-	crown_mat.set_shader_parameter("tree_height", h)
-	crown_mat.set_shader_parameter("base_offset", com)
-	for k in 3:
-		var blob := MeshInstance3D.new()
-		var sphere := SphereMesh.new()
-		var r := crown_r * (1.0 if k == 0 else _rng.randf_range(0.6, 0.8))
-		sphere.radius = r
-		sphere.height = r * 1.7
-		sphere.radial_segments = 12
-		sphere.rings = 6
-		blob.mesh = sphere
-		blob.material_override = crown_mat
-		var off := Vector3.ZERO if k == 0 else Vector3(_rng.randf_range(-1.0, 1.0), _rng.randf_range(-0.5, 0.4), _rng.randf_range(-1.0, 1.0)) * crown_r * 0.7
-		blob.position = Vector3(0.0, h - crown_r - com, 0.0) + off
-		body.add_child(blob)
+	var tree := MeshInstance3D.new()
+	tree.mesh = TreeBuilder.mesh(species, _tree_vis.randi() % TreeBuilder.VARIANTS)
+	tree.set_surface_override_material(0, _bark_material)
+	tree.set_surface_override_material(1, _leaf_material)
+	tree.set_instance_shader_parameter(&"leaf_tint", leaf)
+	tree.set_instance_shader_parameter(&"bark_tint", bark.lerp(Color(0.3, 0.26, 0.2), _tree_vis.randf() * 0.5))
+	tree.set_instance_shader_parameter(&"leaf_size", 0.0 if species == TreeBuilder.Species.CONIFER else 1.0)
+	# a malha nominal tem 10 m de altura e 3 m de raio de copa
+	tree.position = Vector3(0.0, -com, 0.0)
+	tree.scale = Vector3(crown_r / TreeBuilder.R, h / TreeBuilder.H, crown_r / TreeBuilder.R)
+	body.add_child(tree)
 
 	var trunk_shape := CollisionShape3D.new()
 	var tb := BoxShape3D.new()
 	tb.size = Vector3(trunk_r * 1.6, trunk_h, trunk_r * 1.6)
 	trunk_shape.shape = tb
-	trunk_shape.position = trunk.position
+	trunk_shape.position = Vector3(0.0, trunk_h * 0.5 - com, 0.0)
 	body.add_child(trunk_shape)
 	var crown_shape := CollisionShape3D.new()
 	var cs := SphereShape3D.new()
@@ -622,7 +776,12 @@ func _props() -> void:
 			density = 450.0
 			color = Color(0.6, 0.5, 0.36)
 		var at := Vector3(p.x, size.y * 0.5 + 0.02, p.y)
-		var piece := _box_piece(self, Transform3D(Basis(Vector3.UP, _rng.randf() * TAU), at), size, size.x * size.y * size.z * density, color, Piece.Kind.PROP)
+		var prop_mat: Material = null
+		if roll >= 0.8:
+			prop_mat = _shader_mat(SH_WOOD, {"base_color": color, "grain_long": true, "weather": 0.3})
+		elif roll >= 0.6:
+			prop_mat = _shader_mat(SH_WOOD, {"base_color": color, "planks": 0.16, "weather": 0.35})
+		var piece := _box_piece(self, Transform3D(Basis(Vector3.UP, _rng.randf() * TAU), at), size, size.x * size.y * size.z * density, color, Piece.Kind.PROP, prop_mat)
 		piece.body.sleeping = true
 		manager.add_free(piece)
 		counts.objetos += 1

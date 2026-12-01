@@ -11,7 +11,8 @@ extends Node3D
 ##   --no-village --no-volume --no-particles   desliga uma parte (para medir ou depurar)
 ##   --detail=1|2                  fratura das casas: 1 paredes e águas inteiras, 2 painéis
 ##   --seed=N                      semente do vilarejo
-##   --cam=wide|street|chase|top|cinema   câmera inicial
+##   --cam=wide|street|chase|top|cinema|close|trees   câmera inicial
+##   --cam-at=x,y,z --cam-to=x,y,z posição e alvo da câmera (passa por cima de --cam)
 ##   --hud=0                       esconde o HUD
 ##   --time-scale=X                câmera lenta (0.25) ou acelerado
 ##   --set=chave=valor,...         parâmetro do solver (chaves de WindSim.u)
@@ -69,6 +70,8 @@ var _flash := 0.0
 var _next_flash := 6.0
 var _selftest_done := false
 var _rng := RandomNumberGenerator.new()
+## sombra do volume (WindSim.shadow_tex) vista pelos shaders da cena
+var _shadow_texture: Texture3DRD
 
 
 func _ready() -> void:
@@ -109,6 +112,10 @@ func _ready() -> void:
 	RenderingServer.global_shader_parameter_set(&"wind_noise", sim.noise_texture.get_rid())
 	RenderingServer.global_shader_parameter_set(&"wind_box_min", SimConfig.BOX_MIN)
 	RenderingServer.global_shader_parameter_set(&"wind_box_size", SimConfig.BOX_SIZE)
+	# sombra do funil e da nuvem de detritos no chão, nas casas e nas árvores
+	_shadow_texture = GpuKit.as_texture_3d(sim.shadow_tex)
+	RenderingServer.global_shader_parameter_set(&"wind_shadow", _shadow_texture.get_rid())
+	RenderingServer.global_shader_parameter_set(&"wind_sun_dir", SimConfig.SUN_DIR.normalized())
 
 	# ---- mundo ---------------------------------------------------------------
 	world = WorldEnv.new()
@@ -161,6 +168,9 @@ func _ready() -> void:
 		hud_layer.visible = false
 
 	_apply_camera_arg(str(args.get("cam", "wide")))
+	if args.has("cam-at") and args.has("cam-to"):
+		camera.cinematic = false
+		camera.place(_vec3_arg(str(args["cam-at"])), _vec3_arg(str(args["cam-to"])))
 
 	print("Vortex: preset %s · grade %dx%dx%d (%.1f M células, h = %.2f m) · %s · GPU %s · shaders em %d ms" % [
 		quality.name, sim.grid.x, sim.grid.y, sim.grid.z, sim.cells / 1e6, sim.cell, _storm_label(),
@@ -170,8 +180,10 @@ func _ready() -> void:
 
 func _exit_tree() -> void:
 	_booted = false
-	for key: StringName in [&"wind_vel", &"wind_noise"]:
+	for key: StringName in [&"wind_vel", &"wind_noise", &"wind_shadow"]:
 		RenderingServer.global_shader_parameter_set(key, RID())
+	if _shadow_texture != null:
+		_shadow_texture.texture_rd_rid = RID()
 	if camera != null:
 		camera.compositor = null
 	if volume != null:
@@ -201,6 +213,13 @@ static func _vec2_arg(text: String, fallback: Vector2) -> Vector2:
 	if parts.size() != 2:
 		return fallback
 	return Vector2(float(parts[0]), float(parts[1]))
+
+
+static func _vec3_arg(text: String) -> Vector3:
+	var parts := text.split(",")
+	if parts.size() != 3:
+		return Vector3.ZERO
+	return Vector3(float(parts[0]), float(parts[1]), float(parts[2]))
 
 
 func _storm_label() -> String:
@@ -261,6 +280,10 @@ func _apply_camera_arg(cam_name: String) -> void:
 			camera.cinematic = true
 		"close":
 			camera.place(Vector3(38.0, 9.0, 44.0), Vector3(0.0, 9.0, 0.0))
+		"trees":
+			# de perto num grupo de árvores (semente 7: carvalhos, arbusto, conífera e um álamo ao fundo),
+			# com o sol pelas costas e fora do caminho do tornado
+			camera.place(Vector3(-45.0, 3.4, -63.0), Vector3(-27.0, 5.6, -85.0))
 		_:
 			camera.place(Vector3(150.0, 26.0, 165.0), Vector3(0.0, 42.0, 0.0))
 

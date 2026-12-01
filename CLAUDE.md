@@ -37,8 +37,8 @@ de `scripts/main.gd`).
   divergência antes/depois da projeção (leitura síncrona: trava o frame, só para medir).
   `--debug-debris` imprime a peça com a maior força/peso. Mande para arquivo e leia o arquivo.
 - Cena: `--ef=0..5`, `--hurricane=0..5`, `--still --at=x,z`, `--start=x,z --heading=graus`, `--detail=1|2`,
-  `--seed=N`, `--cam=wide|street|chase|top|cinema|close`, `--no-village`, `--no-volume`, `--no-particles`,
-  `--time-scale=0.25`, `--hud=0`.
+  `--seed=N`, `--cam=wide|street|chase|top|cinema|close|trees`, `--cam-at=x,y,z --cam-to=x,y,z` (câmera
+  livre para conferir um detalhe), `--no-village`, `--no-volume`, `--no-particles`, `--time-scale=0.25`, `--hud=0`.
 - Parâmetro sem editar código: `--set=chave=valor,...` (chaves de `WindSim.u`) e `--look=chave=valor,...`
   (chaves de `WindVolumeEffect.look`).
 - Saídas locais (`shots/`, `logs/`) estão no `.gitignore`. Imagem que vai para a documentação: `docs/media/`.
@@ -81,7 +81,18 @@ TornadoModel (CPU)  ──parâmetros──▶  WindSim (GPU, 60 passos/s)  ─�
   pressão a barlavento (autorrotação), Magnus, sustentação de objeto no chão e rajadas abaixo da grade.
 - **Desenho**. `WindVolumeEffect` é um `CompositorEffect` pós-transparente: raymarch em três trechos
   (caixa da simulação, funil analítico acima dela, camada de nuvem) → filtro temporal → composição no
-  buffer HDR. Partículas (`debris.gdshader`) e materiais (`ground`, `tree`) amostram `wind_vel`.
+  buffer HDR. Partículas (`debris.gdshader`) e materiais (`ground`, `tree`, `bark`) amostram `wind_vel`.
+- **Materiais da cena (`shaders/spatial/`)**. Tudo procedural, sem textura em disco: `siding` (ripas),
+  `shingles` (telha), `masonry` (concreto e tijolo), `wood` (cerca, poste, caixote), `opening` (janela e
+  porta numa caixa só), `paint` (cor lisa), `ground`, `tree` + `bark`. Todos incluem
+  `inc/vortex_common.gdshaderinc` (os uniforms globais e `volume_shadow()`); os de caixa incluem
+  `inc/box_common.gdshaderinc`, que desenha o padrão **em metros no espaço do objeto** (acompanha a peça
+  que voa). O céu é `shaders/sky/storm_sky.gdshader`.
+- **Sombra do volume na cena**. `main.gd` expõe `WindSim.shadow_tex` como o uniform global `wind_shadow`
+  (r = sol, g = céu). `volume_shadow()` encadeia três leituras de 110 m ao longo do raio do sol e os
+  shaders multiplicam a luz direta por ela na função `light()`.
+- **Árvores**. `TreeBuilder` gera 3 malhas por espécie (carvalho, álamo, conífera, arbusto) no tamanho
+  nominal de 10 m e o vilarejo as escala. A física não lê a malha: continua caixa do tronco + esfera da copa.
 
 `docs/FISICA.md` tem as fórmulas, de onde vêm e o que os testes medem. `docs/pesquisa/` tem o
 levantamento bruto (6 arquivos, com fontes e o que não foi confirmado). `docs/ROADMAP.md` tem o que falta.
@@ -117,3 +128,22 @@ levantamento bruto (6 arquivos, com fontes e o que não foi confirmado). `docs/R
     (declare `var x: bool = d.campo`).
 13. Erro de compilação de `.comp`: o fonte expandido (com `#include` resolvido e números de linha) é
     gravado em `user://shader_debug/`; o caminho aparece no erro.
+14. **Aparência não consome `_rng`.** Em `village.gd`, `_rng` decide traçado, massas e ventos de falha;
+    `_vis` e `_tree_vis` decidem espécie, enfeites e tons. Sorteio novo de aparência vai nos dois últimos,
+    senão o vilarejo inteiro (e o resultado dos testes de dano) muda de lugar.
+15. **Um material por (shader, parâmetros)**, via `Village._shader_mat()`: nunca um por peça. O que varia
+    por peça vai em uniform de instância (`piece_seed`, `piece_offset`, `slope_dir`, `leaf_tint`).
+    Painéis da mesma parede dividem a semente e recebem o deslocamento (`_continue_pattern`): assim as
+    ripas passam de um painel para o outro sem emenda.
+16. **Uniform de instância em malha de duas superfícies precisa de `instance_index(n)` explícito.** A
+    casca e a folhagem são dois shaders na mesma instância e dividem a mesma tabela; sem o índice, a
+    folha recebia a cor da casca.
+17. **Material novo tem de escurecer sob o funil.** Inclua `inc/vortex_common.gdshaderinc`, calcule
+    `volume_shadow()` e multiplique a luz direta em `light()` (macro `BOX_LIGHT` nas caixas). Um
+    `StandardMaterial3D` não recebe essa sombra: use `paint.gdshader` para cor lisa.
+18. **Depois de editar um `.gdshader`, a primeira execução engasga** (~0,45 s por variante, compilando
+    pipelines; a linha `PERF` mostra `process 4xx`). Descarte essa execução ao medir fps. E meça contra a
+    base na mesma hora, alternando as duas: neste notebook o fps varia ±10% de uma execução para outra.
+19. **SSIL e SDFGI estão desligados de propósito** (custam ~12% e ~25% no `high`). O orçamento de
+    imagem do chão é o que mais pesa: ele cobre a tela, então leitura de textura que só serve de perto
+    ou só no asfalto fica atrás de um `if` em `ground.gdshader`.

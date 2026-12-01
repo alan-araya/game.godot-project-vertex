@@ -7,6 +7,8 @@
 | Kernels de pressão (`wind_divergence`, `wind_jacobi`, `wind_project`) e estrutura do raymarch (`volume_*`) | adaptados do Project Dracarys | do autor |
 | `icon.svg` | ícone padrão do Godot | CC0 |
 | Geometria do vilarejo, materiais, céu | gerados em código (`scripts/world/village.gd`, `scripts/scene/world_env.gd`) | do projeto |
+| Árvores (4 espécies, malha e balanço) | geradas em código (`scripts/world/tree_builder.gd`, `shaders/spatial/tree.gdshader`, `bark.gdshader`) | do projeto |
+| Materiais procedurais (ripas, telha, concreto, tijolo, madeira, janela, chão) e céu de tempestade | shaders do projeto (`shaders/spatial/*.gdshader`, `shaders/sky/storm_sky.gdshader`); usam só a textura de ruído gerada na partida | do projeto |
 | Imagens em `docs/media/` | capturas do próprio simulador | do projeto |
 
 Nenhum asset de terceiros (textura, modelo, áudio) foi incluído até aqui. Ao incluir um, registre

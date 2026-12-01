@@ -7,7 +7,14 @@ extends RefCounted
 ## passa pela camada de nuvem, então o ambiente manda mais que a luz direcional.
 
 const GROUND_SHADER := preload("res://shaders/spatial/ground.gdshader")
+const SKY_SHADER := preload("res://shaders/sky/storm_sky.gdshader")
 const GROUND_SIZE := 2400.0
+
+## As mesmas cores que o raymarch usa (WindVolumeEffect.sun_color / sky_color /
+## fog_color): a cena e o volume têm de parecer iluminados pelo mesmo céu.
+const SUN_COLOR := Color(1.0, 0.86, 0.68)
+const SKY_COLOR := Color(0.42, 0.47, 0.5)
+const FOG_COLOR := Color(0.5, 0.52, 0.5)
 
 var environment: Environment
 var sun: DirectionalLight3D
@@ -17,57 +24,83 @@ var flash_light: DirectionalLight3D
 
 func setup(root: Node3D, world_environment: WorldEnvironment) -> void:
 	# ---- céu -----------------------------------------------------------
-	var sky_material := ProceduralSkyMaterial.new()
-	sky_material.sky_top_color = Color(0.2, 0.225, 0.24)
-	sky_material.sky_horizon_color = Color(0.62, 0.62, 0.55)
-	sky_material.sky_curve = 0.09
-	sky_material.ground_bottom_color = Color(0.12, 0.13, 0.12)
-	sky_material.ground_horizon_color = Color(0.62, 0.62, 0.55)
-	sky_material.sun_angle_max = 0.0
-	sky_material.sun_curve = 0.01
-	sky_material.energy_multiplier = 0.85
+	var sky_material := ShaderMaterial.new()
+	sky_material.shader = SKY_SHADER
+	sky_material.set_shader_parameter("sun_dir", SimConfig.SUN_DIR.normalized())
+	sky_material.set_shader_parameter("sun_color", SUN_COLOR)
+	sky_material.set_shader_parameter("horizon_cool", SKY_COLOR.lerp(FOG_COLOR, 0.5))
 	var sky := Sky.new()
 	sky.sky_material = sky_material
+	# Modo REALTIME (pede radiância de 256). O céu não muda no tempo, mas no modo QUALITY
+	# o cálculo da radiância custa um engasgo de ~0,45 s na partida; medido, o REALTIME
+	# não custa fps a mais.
+	sky.process_mode = Sky.PROCESS_MODE_REALTIME
+	sky.radiance_size = Sky.RADIANCE_SIZE_256
 
 	environment = Environment.new()
 	environment.background_mode = Environment.BG_SKY
 	environment.sky = sky
 	environment.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	environment.ambient_light_energy = 1.0
+	# Metade da luz ambiente vem do céu desenhado (quente do lado do sol) e metade de uma
+	# cor fixa: a luz difusa da camada de nuvem, que o shader de céu não tem.
+	environment.ambient_light_sky_contribution = 0.5
+	environment.ambient_light_color = SKY_COLOR.lightened(0.25)
+	environment.ambient_light_energy = 1.7
 	environment.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 	environment.tonemap_mode = Environment.TONE_MAPPER_AGX
 	environment.tonemap_exposure = 1.0
 	environment.tonemap_white = 6.0
 	environment.fog_enabled = true
 	environment.fog_mode = Environment.FOG_MODE_EXPONENTIAL
-	environment.fog_light_color = Color(0.5, 0.52, 0.5)
+	environment.fog_light_color = FOG_COLOR
 	environment.fog_density = 0.0011
 	environment.fog_sky_affect = 0.0
-	environment.fog_aerial_perspective = 0.3
+	# a distância puxa para a cor do céu naquela direção: quente para o lado do sol
+	environment.fog_aerial_perspective = 0.4
+	environment.fog_sun_scatter = 0.12
 	environment.glow_enabled = true
 	environment.glow_intensity = 0.25
 	environment.glow_bloom = 0.02
+	# oclusão de ambiente: o sol direto é fraco, então é ela que assenta as casas no chão
 	environment.ssao_enabled = true
-	environment.ssao_radius = 1.6
-	environment.ssao_intensity = 1.6
+	environment.ssao_radius = 1.8
+	environment.ssao_intensity = 1.8
+	environment.ssao_power = 1.4
+	environment.ssao_light_affect = 0.12
 	environment.adjustment_enabled = true
 	environment.adjustment_contrast = 1.08
-	environment.adjustment_saturation = 0.92
+	environment.adjustment_saturation = 0.94
+	# SSIL e SDFGI ficam desligados: medidos no preset high com o tornado sobre o vilarejo,
+	# custam ~12% e ~25% de fps, e o SDFGI não acompanha peças que voam.
 	world_environment.environment = environment
 
 	# ---- luz -------------------------------------------------------------
+	# Sol baixo (19° acima do horizonte), passando por baixo da camada de nuvem.
 	sun = DirectionalLight3D.new()
 	sun.name = "Sun"
 	root.add_child(sun)
 	sun.look_at_from_position(SimConfig.SUN_DIR * 100.0, Vector3.ZERO, Vector3.UP)
-	sun.light_color = Color(1.0, 0.88, 0.72)
-	sun.light_energy = 1.25
+	sun.light_color = SUN_COLOR
+	sun.light_energy = 1.45
+	sun.light_angular_distance = 0.0
 	sun.shadow_enabled = true
+	# 4 cascatas até 340 m (o vilarejo tem ~250 m e a câmera larga fica a ~230 m do
+	# centro). As duas primeiras são curtas: é nelas que se vê a sombra das ripas, das
+	# cercas e das folhas de perto.
 	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
-	sun.directional_shadow_max_distance = 420.0
-	sun.shadow_blur = 1.4
-	sun.shadow_bias = 0.04
-	sun.shadow_normal_bias = 1.5
+	sun.directional_shadow_max_distance = 340.0
+	sun.directional_shadow_split_1 = 0.055
+	sun.directional_shadow_split_2 = 0.15
+	sun.directional_shadow_split_3 = 0.4
+	sun.directional_shadow_blend_splits = false
+	sun.directional_shadow_fade_start = 0.85
+	sun.directional_shadow_pancake_size = 30.0
+	sun.shadow_blur = 1.2
+	# sol rasante: pouco viés na profundidade (senão a sombra descola do pé da parede)
+	# e o resto no viés pela normal, que é o que tira o serrilhado das faces de lado
+	sun.shadow_bias = 0.03
+	sun.shadow_normal_bias = 1.1
+	RenderingServer.directional_shadow_atlas_set_size(4096, true)
 
 	# clarão de relâmpago: luz de cima, sem sombra, ligada por instantes
 	flash_light = DirectionalLight3D.new()

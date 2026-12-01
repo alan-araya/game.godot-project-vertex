@@ -1,22 +1,35 @@
-// Chão do vilarejo: grama, ruas de asfalto em cruz e calçadas de terra, tudo
-// procedural em coordenadas do mundo. A grama escurece e "deita" onde o vento é forte
-// (amostra o campo de velocidade da simulação).
+// Chão do vilarejo: grama, ruas de asfalto em cruz, acostamento de terra e trilhas,
+// tudo procedural em coordenadas do mundo.
+//
+// Sem repetição visível: o ruído é uma textura periódica de 64³, então cada camada usa
+// uma escala que não é múltipla das outras, um giro próprio e uma fatia própria da
+// textura. A repetição de cada uma (de 1,3 m a 613 m) nunca coincide com a das demais.
+//
+// A grama escurece e "deita" onde o vento é forte (amostra o campo de velocidade da
+// simulação) e a luz direta some sob o funil e a nuvem de detritos (wind_shadow).
 shader_type spatial;
 render_mode cull_back;
 
-global uniform sampler3D wind_vel : filter_linear, repeat_disable;
-global uniform sampler3D wind_noise : filter_linear, repeat_enable;
-global uniform vec3 wind_box_min;
-global uniform vec3 wind_box_size;
-global uniform float wind_time;
+#include "inc/vortex_common.gdshaderinc"
 
 uniform float road_half = 3.6;
 uniform float verge = 1.6;
 
 varying vec3 world_pos;
+varying vec2 vol;
 
-float fbm(vec2 p) {
-	return texture(wind_noise, vec3(p, 0.37)).a * 0.6 + texture(wind_noise, vec3(p * 3.7, 0.11)).a * 0.4;
+vec2 spin(vec2 p, float a) {
+	float c = cos(a);
+	float s = sin(a);
+	return vec2(p.x * c - p.y * s, p.x * s + p.y * c);
+}
+
+float layer(vec2 p, float scale, float angle, float slice) {
+	return texture(wind_noise, vec3(spin(p, angle) / scale, slice)).a;
+}
+
+float stretch(float v, float gain) {
+	return clamp((v - 0.5) * gain + 0.5, 0.0, 1.0);
 }
 
 void vertex() {
@@ -25,40 +38,113 @@ void vertex() {
 
 void fragment() {
 	vec2 p = world_pos.xz;
-	float n = fbm(p / 41.0);
-	float fine = texture(wind_noise, vec3(p / 3.1, 0.7)).a;
+	float dist = length(VERTEX);
+	// detalhe menor que o pixel some com a distância (senão vira chuvisco)
+	float near = 1.0 - smoothstep(25.0, 110.0, dist);
 
-	// ruas: uma ao longo de x (z = 0) e outra ao longo de z (x = 0), só dentro do vilarejo
+	float macro = stretch(layer(p, 613.0, 0.6, 0.13), 3.2);
+	float meso = stretch(layer(p, 157.0, 1.9, 0.41), 3.0);
+	float mid = stretch(layer(p, 37.3, 2.7, 0.77), 2.6);
+	float fine = stretch(layer(p, 7.9, 0.3, 0.29), 2.4);
+	// (as camadas que só aparecem de perto, ou só no asfalto, ficam atrás de um `if`: o
+	// chão cobre a tela quase toda e cada leitura de textura a menos conta)
+	float micro = 0.5;
+	if (near > 0.0) {
+		micro = layer(p, 1.31, 1.1, 0.55) * 0.5 + layer(p, 0.37, 2.3, 0.83) * 0.5;
+	}
+
+	// ---- ruas: uma ao longo de x (z = 0) e outra ao longo de z (x = 0), só no vilarejo ----
 	float dx = abs(p.y);
 	float dz = abs(p.x);
-	float in_town = 1.0 - smoothstep(118.0, 124.0, max(abs(p.x), abs(p.y)));
+	float in_town = 1.0 - smoothstep(116.0, 126.0, max(abs(p.x), abs(p.y)) + (mid - 0.5) * 6.0);
 	float d_road = min(dx, dz);
-	float road = (1.0 - smoothstep(road_half - 0.15, road_half + 0.15, d_road)) * in_town;
-	float dirt = (1.0 - smoothstep(road_half + verge * 0.4, road_half + verge + n * 1.5, d_road)) * in_town;
+	// borda do asfalto roída e acostamento de largura irregular
+	float edge = d_road + (fine - 0.5) * 0.35 + (micro - 0.5) * 0.12;
+	float road = (1.0 - smoothstep(road_half - 0.06, road_half + 0.06, edge)) * in_town;
+	float shoulder_w = verge * (0.35 + 1.5 * mid) + (fine - 0.5) * 0.8;
+	float dirt = (1.0 - smoothstep(road_half + shoulder_w * 0.35, road_half + shoulder_w, d_road)) * in_town;
 
-	vec3 grass = mix(vec3(0.085, 0.16, 0.045), vec3(0.2, 0.26, 0.07), n);
-	grass = mix(grass, vec3(0.3, 0.29, 0.12), smoothstep(0.55, 0.95, fine) * 0.5);
+	// ---- grama ----
+	float lush = macro * 0.45 + meso * 0.35 + mid * 0.2;
+	vec3 grass = mix(vec3(0.062, 0.115, 0.04), vec3(0.165, 0.215, 0.07), smoothstep(0.25, 0.75, lush));
+	// touceiras secas e manchas de trevo mais escuro
+	float dry = smoothstep(0.5, 0.8, meso * 0.5 + fine * 0.5) * (0.4 + 0.6 * macro);
+	grass = mix(grass, vec3(0.215, 0.23, 0.105), dry * 0.4);
+	grass = mix(grass, vec3(0.05, 0.11, 0.045), smoothstep(0.62, 0.8, fine * 0.6 + (1.0 - mid) * 0.4) * 0.5);
+	grass *= 0.7 + 0.6 * mix(0.5, stretch(micro, 2.5), near);
 
-	// vento junto ao chão: a grama deitada mostra o lado claro, em faixas que andam
+	// ---- terra: falhas no gramado, trilhas de passagem e o acostamento ----
+	float bare = smoothstep(0.76, 0.9, mid * 0.5 + (1.0 - macro) * 0.3 + fine * 0.2);
+	// trilha: curva de nível do ruído médio, interrompida aqui e ali
+	float trail = (1.0 - smoothstep(0.004, 0.013, abs(meso - 0.46))) * smoothstep(0.4, 0.6, mid) * in_town;
+	float soil_mix = max(max(bare * 0.7, trail * 0.6), dirt);
+	vec3 soil = mix(vec3(0.165, 0.125, 0.085), vec3(0.275, 0.22, 0.155), fine);
+	soil *= 0.85 + 0.3 * mix(0.5, micro, near);
+	// cascalho claro no acostamento
+	if (dirt * near > 0.0) {
+		float gravel = smoothstep(0.6, 0.72, layer(p, 0.47, 0.9, 0.9)) * near * dirt;
+		soil = mix(soil, vec3(0.42, 0.4, 0.36), gravel * 0.7);
+	}
+
+	// ---- vento junto ao chão: a grama deitada mostra o lado claro, em faixas que andam ----
 	vec3 uvw = (vec3(world_pos.x, 1.5, world_pos.z) - wind_box_min) / wind_box_size;
 	vec3 wind = texture(wind_vel, uvw).xyz;
 	float speed = length(wind.xz);
 	vec2 dir = wind.xz / max(speed, 0.01);
 	float wave = texture(wind_noise, vec3((p - dir * wind_time * speed * 0.35) / 17.0, 0.5)).a;
 	float flat_grass = smoothstep(8.0, 45.0, speed) * smoothstep(0.35, 0.75, wave);
-	grass = mix(grass, vec3(0.33, 0.38, 0.17), flat_grass * 0.55);
+	grass = mix(grass, vec3(0.31, 0.355, 0.165), flat_grass * 0.55);
 
-	vec3 soil = mix(vec3(0.27, 0.2, 0.13), vec3(0.36, 0.29, 0.2), fine);
-	vec3 asphalt = mix(vec3(0.09, 0.09, 0.095), vec3(0.14, 0.14, 0.14), fine);
-	// faixa central tracejada
-	float dash_x = step(dx, 0.09) * step(0.5, fract(p.x / 6.0)) * step(road_half + 2.0, dz);
-	float dash_z = step(dz, 0.09) * step(0.5, fract(p.y / 6.0)) * step(road_half + 2.0, dx);
-	asphalt = mix(asphalt, vec3(0.62, 0.55, 0.22), max(dash_x, dash_z));
+	// ---- asfalto ----
+	vec3 asphalt = vec3(0.1);
+	float wheel = 0.0;
+	if (road > 0.0) {
+		float agg = layer(p, 0.37, 0.5, 0.21);
+		asphalt = mix(vec3(0.07, 0.07, 0.075), vec3(0.125, 0.125, 0.125), fine * 0.6 + mid * 0.4);
+		asphalt *= 0.8 + 0.4 * mix(0.5, agg, near);
+		// trilhas de roda mais claras e polidas (duas por faixa)
+		float lane = abs(d_road - 1.8);
+		wheel = (1.0 - smoothstep(0.25, 0.55, abs(lane - 0.75))) * (0.5 + 0.5 * mid);
+		asphalt *= 1.0 + 0.22 * wheel;
+		// trincas: curvas de nível de um ruído fino, e remendos mais escuros
+		float crack = (1.0 - smoothstep(0.001, 0.005, abs(layer(p, 11.3, 2.2, 0.63) - 0.5))) * smoothstep(0.5, 0.65, mid) * near;
+		asphalt *= 1.0 - 0.45 * crack;
+		asphalt *= 1.0 - 0.3 * smoothstep(0.68, 0.74, layer(p, 23.0, 1.4, 0.05));
+		// faixa central tracejada, gasta
+		float dash_x = (1.0 - smoothstep(0.07, 0.1, dx)) * step(0.5, fract(p.x / 6.0)) * step(road_half + 2.0, dz);
+		float dash_z = (1.0 - smoothstep(0.07, 0.1, dz)) * step(0.5, fract(p.y / 6.0)) * step(road_half + 2.0, dx);
+		float paint = max(dash_x, dash_z) * smoothstep(0.25, 0.6, fine + agg * 0.4);
+		asphalt = mix(asphalt, vec3(0.6, 0.53, 0.22), paint * 0.85);
+		// terra arrastada para cima do asfalto junto à borda
+		asphalt = mix(asphalt, soil * 0.8, smoothstep(road_half - 0.9, road_half, edge) * 0.5 * fine);
+	}
 
-	vec3 col = mix(grass, soil, dirt);
+	vec3 col = mix(grass, soil, soil_mix);
 	col = mix(col, asphalt, road);
 
+	// relevo: a grama e a terra são ásperas, o asfalto é liso
+	vec3 n_world = vec3(0.0, 1.0, 0.0);
+	if (near > 0.0) {
+		vec3 nv = texture(wind_noise, vec3(spin(p, 0.8) / 0.53, 0.2)).rgb - 0.5;
+		float rough_n = mix(0.9, 0.2, road) * near;
+		n_world = normalize(vec3(nv.x * rough_n, 1.0, nv.z * rough_n));
+	}
+	// grama deitada: a normal vira para onde o vento empurra
+	n_world = normalize(n_world + vec3(dir.x, 0.0, dir.y) * flat_grass * 0.35 * (1.0 - road));
+
+	vol = volume_shadow(world_pos);
 	ALBEDO = col;
-	ROUGHNESS = mix(0.95, 0.8, road);
-	SPECULAR = 0.25;
+	NORMAL = normalize(mat3(VIEW_MATRIX) * n_world);
+	ROUGHNESS = mix(0.95, 0.78 - 0.1 * wheel, road);
+	SPECULAR = mix(0.2, 0.35, road);
+	AO = mix(1.0, vol.y, 0.6);
+}
+
+void light() {
+	float ndl = clamp(dot(NORMAL, LIGHT), 0.0, 1.0);
+	DIFFUSE_LIGHT += ndl * ATTENUATION * LIGHT_COLOR / PI * vol.x;
+	// brilho raso do asfalto polido contra o sol baixo
+	vec3 h = normalize(LIGHT + VIEW);
+	float spec = pow(clamp(dot(NORMAL, h), 0.0, 1.0), 40.0) * (1.0 - ROUGHNESS) * 0.6;
+	SPECULAR_LIGHT += spec * ndl * ATTENUATION * LIGHT_COLOR / PI * vol.x;
 }

@@ -62,3 +62,11 @@ wind_time={
 "type": "float",
 "value": 0.0
 }
+wind_shadow={
+"type": "sampler3D",
+"value": ""
+}
+wind_sun_dir={
+"type": "vec3",
+"value": Vector3(-0.56, 0.33, 0.76)
+}
