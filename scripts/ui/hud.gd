@@ -56,7 +56,7 @@ func setup(quality: Dictionary, grid: Vector3i, gpu_name: String) -> void:
 	var help := _label(
 		"0-5 classe EF / categoria · T tornado · U furacão · setas dirigem o tornado · P parar/andar\n"
 		+ "mouse gira · roda aproxima · botão direito desloca · F seguir · C câmera automática\n"
-		+ "espaço pausa · [ ] câmera lenta · R refaz o vilarejo · H esconde o painel · Esc sai", 11, DIM)
+		+ "espaço pausa · [ ] câmera lenta · R refaz o vilarejo · G ajustes ao vivo · M som · H esconde o painel · Esc sai", 11, DIM)
 	help.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
 	help.position = Vector2(28, -74)
 	add_child(help)
@@ -91,16 +91,18 @@ func set_state(main: Node) -> void:
 	var model: TornadoModel = main.model
 	var debris: DebrisManager = main.debris
 	var wind := debris.peak_ground_wind
+	var cloud_base: float = main.sim.u.cloud_base
 	if model.mode == 1:
 		_storm.text = "FURACÃO · %.0f m/s a 10 m (%.0f km/h)" % [model.ambient.length(), model.ambient.length() * 3.6]
 		_wind.text = "vento medido a 3 m: %5.1f m/s (%3.0f km/h)" % [wind, wind * 3.6]
 	else:
-		var nominal: float = TornadoModel.EF_PRESETS[model.ef].peak * model.intensity
+		var nominal: float = main.peak_target * model.intensity
 		_storm.text = "TORNADO %s" % TornadoModel.EF_PRESETS[model.ef].name
 		_wind.text = "pico em relação ao chão: %5.1f m/s (%3.0f km/h)\nmédia na sonda de 4 m, a 3 m do chão: %5.1f m/s\nnúcleo %.0f m · translação %.0f m/s · déficit de pressão %.0f hPa\nfunil no chão: %s" % [
 			nominal, nominal * 3.6, wind,
 			model.core_radius, model.translation.length(), model.pressure_deficit(model.center) / 100.0,
-			("%.0f m de raio" % model.funnel_radius(0.0)) if model.funnel_radius(0.0) > 0.0 else "não toca (só a nuvem de detritos)"]
+			("%.0f m de raio" % model.funnel_radius(0.0, cloud_base)) if model.funnel_radius(0.0, cloud_base) > 0.0 else "não toca (só a nuvem de detritos)"]
 	_damage.text = "dano no vilarejo: %3.0f%% · peças soltas %d · no ar %d\nmais rápida %.0f m/s · mais alta %.0f m" % [
 		debris.damage_fraction() * 100.0, debris.free.size(), debris.airborne, debris.fastest, debris.highest]
-	_perf.text = "%.0f fps · %.0f passos/s%s" % [main.fps, main.sim_rate, " · PAUSA" if main.paused else ("" if is_equal_approx(main.time_scale, 1.0) else " · %.2f×" % main.time_scale)]
+	_perf.text = "%.0f fps · %.0f passos/s%s%s" % [main.fps, main.sim_rate, " · PAUSA" if main.paused else ("" if is_equal_approx(main.time_scale, 1.0) else " · %.2f×" % main.time_scale),
+		" · sem som" if main.sound != null and main.sound.muted else ""]

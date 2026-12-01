@@ -185,7 +185,7 @@ func _pack_params(scene_data: RenderSceneData, full: Vector2i) -> PackedByteArra
 		right.x, right.y, right.z, cam_far,
 		up.x, up.y, up.z, float(_frame % 64),
 		fwd.x, fwd.y, fwd.z, float(steps),
-		b.x, b.y, b.z, SimConfig.CLOUD_BASE,
+		b.x, b.y, b.z, float(sim.u.cloud_base),
 		s.x, s.y, s.z, SimConfig.RENDER_TOP,
 		sun.x, sun.y, sun.z, look.sun,
 		sun_color.r, sun_color.g, sun_color.b, look.sky,

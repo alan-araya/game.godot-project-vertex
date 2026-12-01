@@ -23,8 +23,10 @@ Abaixo, `godot` é esse executável; os argumentos depois de `--` são do projet
 de `scripts/main.gd`).
 
 - **Depois de criar ou renomear um `class_name`**: `godot --path . --headless --import` (refaz o cache de classes).
-- **Rodar**: `godot --path .` · tornado EF3 atravessando o vilarejo, preset `high`.
-- **Testes sem GPU** (modelo do vórtice, cargas de vento, falha progressiva, regras de quebra; 85 verificações):
+- **Rodar**: `godot --path .` · abre a tela inicial (escolha da tempestade e do preset). Com qualquer um
+  de `--ef`, `--hurricane`, `--shot`, `--selftest`, `--profile`, `--quit-after` a tela não aparece e roda
+  o tornado EF3 no preset `high`, como antes. `--menu` e `--no-menu` forçam.
+- **Testes sem GPU** (modelo do vórtice, cargas de vento, falha progressiva, regras de quebra, atmosfera; 94 verificações):
   `godot --headless --path . --script tools/run_tests.gd` · sai com código 0 se passou.
   Não há como rodar um teste só: comente as chamadas em `_run()`.
 - **Autoteste da GPU** (solver contra o modelo analítico, tornado parado, sem vilarejo):
@@ -42,6 +44,17 @@ de `scripts/main.gd`).
 - **Destruição fina**: `--debug-breaks` imprime cada quebra, míssil, vidro e árvore partida com a posição
   (serve para apontar a câmera; **não meça desempenho com ele**, ver armadilha 22). `--no-breaks` e
   `--no-missiles` desligam a quebra por impacto e o míssil de vento, para comparar.
+- **Atmosfera e som (fase 4)**: a linha `SOM` do `--profile` traz o custo do script de som por frame,
+  o nível (dB) de cada camada, as vozes ocupadas e os eventos tocados e descartados; a `ATMOSFERA`
+  traz chuva e granizo na câmera, chão molhado, raios e cabos arrebentados. `--mute`/`--sound`,
+  `--rain=X`, `--hail=X`, `--no-rain`, `--no-cables`, `--panel` (abre o painel de ajustes),
+  `--lightning-at=S[,graus,m]` e `--lightning-hold=S` (raio forçado e seguro aceso, para screenshot),
+  `--menu-test=ef|hurricane,N,preset` ("clica" em começar depois de 2 s: testa os dois caminhos da
+  tela inicial), `--panel-test` (mexe nos sliders por código e imprime o resultado).
+- **Áudio**: `python tools/gen_audio.py` refaz os 20 `.wav` de `assets/audio/` e imprime pico, RMS e
+  espectro de cada um (reimporte depois). `--audio-dump=<wav>` grava a saída do Master (funciona com
+  `--mute`) e `python tools/check_audio_dump.py <wav>` confere pico, RMS, clipping e faixas por
+  janela de 4 s. É assim que o som é validado: ninguém ouve numa execução automática.
 - Cena: `--ef=0..5`, `--hurricane=0..5`, `--still --at=x,z`, `--start=x,z --heading=graus`, `--detail=1|2`,
   `--seed=N`, `--cam=wide|street|chase|top|cinema|close|trees`, `--cam-at=x,y,z --cam-to=x,y,z` (câmera
   livre para conferir um detalhe), `--no-village`, `--no-volume`, `--no-particles`, `--time-scale=0.25`, `--hud=0`.
@@ -108,6 +121,25 @@ TornadoModel (CPU)  ──parâmetros──▶  WindSim (GPU, 60 passos/s)  ─�
 - **Sombra do volume na cena**. `main.gd` expõe `WindSim.shadow_tex` como o uniform global `wind_shadow`
   (r = sol, g = céu). `volume_shadow()` encadeia três leituras de 110 m ao longo do raio do sol e os
   shaders multiplicam a luz direta por ela na função `light()`.
+- **Atmosfera (`scripts/fx/`, fase 4)**. `RainParticles` são dois `GPUParticles3D` (chuva e granizo)
+  com `shaders/particles/rain.gdshader`: mesmo padrão da poeira (nunca reinicia, vida no shader, lê
+  `vel_tex`), num volume de 72×48×72 m que anda com a câmera; a partícula dá a volta nas laterais e
+  renasce no topo. Ele também decide o "tempo": quanto chove em cada lugar, os episódios de granizo e
+  o uniform global `rain_wet` (chão molhado em `ground.gdshader`). `LightningBolt` gera a malha do
+  raio a cada descarga; o `main` tira dele o clarão (`WorldEnv.aim_flash`/`set_flash`, `volume.flash`)
+  e agenda o trovão. Nada disso entra no vento nem no dano.
+- **Cabos (`scripts/world/power_lines.gd`)**. Uma malha só para todos os vãos; a posição de cada vértice
+  sai de `cable.gdshader` (catenária, balanço pelo vento da simulação, queda quando um poste cai) a
+  partir de três uniforms de instância. A CPU só olha `Piece.attached` dos dois postes de cada vão.
+  `Village.poles` e o sinal `Village.built` existem para isso.
+- **Som (`scripts/audio/sound_manager.gd`)**. Laços (rugido grave e médio no eixo do vórtice, vento,
+  assobio, chuva) com o volume em dB calculado no script, vozes posicionais para os eventos do
+  `DebrisManager` (sinais `piece_released`, `piece_broken`, `piece_hit`, `glass_shattered`) com teto de
+  11 eventos/s, trovão com atraso `d/340`, limitador no Master. Os `.wav` são gerados por
+  `tools/gen_audio.py`.
+- **Interface (`scripts/ui/`)**. `Hud`, `TuningPanel` (tecla G) e `StartMenu` ficam em camadas de canvas
+  separadas: a do HUD some com `H`, a do painel e da tela inicial (`UI`, camada 2) não. A tela inicial
+  troca de preset recarregando a cena com `Main.restart_args` (estático, passa por cima da linha de comando).
 - **Árvores**. `TreeBuilder` gera 3 malhas por espécie (carvalho, álamo, conífera, arbusto) no tamanho
   nominal de 10 m e o vilarejo as escala. A física não lê a malha: continua caixa do tronco + esfera da copa.
 
@@ -185,3 +217,34 @@ levantamento bruto (6 arquivos, com fontes e o que não foi confirmado). `docs/R
     em `Fracture.MISSILE_*` ou na eficiência do impacto: rode os cinco EF e compare com a tabela.
 24. **O critério tronco × raiz usa um diâmetro à altura do peito próprio** (`h / esbeltez`), não o
     `trunk_r` da colisão e do desenho, que é bem mais grosso. Com o raio do desenho nenhuma árvore partiria.
+25. **A base da nuvem deixou de ser constante.** O valor vivo é `WindSim.u.cloud_base` (o painel mexe);
+    `SimConfig.CLOUD_BASE` é só o padrão. Os três lugares que têm de concordar leem a mesma chave:
+    `SimParams.ground.z` (dens_sources), `VolumeParams.box_min.w` (o `WindVolumeEffect` lê `sim.u`) e
+    `TornadoModel.funnel_radius(z, cloud_base)` (quem chama passa: o HUD passa; o padrão do argumento
+    continua sendo a constante, que é o que os testes usam).
+26. **O painel não mexe em `vmax` direto.** Ele mexe em `Main.peak_target` e chama `Main.recalibrate()`
+    (a bisseção de `calibrate_peak`, 6 a 23 mil chamadas de `wind_at`: 20 a 100 ms), com 0,12 s de atraso
+    depois do último movimento do slider. Parâmetro novo do modelo que muda o pico: passe por `_set_model`.
+27. **Controle de interface não pega foco** (`focus_mode = FOCUS_NONE` em slider e botão): as teclas têm
+    de continuar chegando ao `_unhandled_input` do `main`. E `set_anchors_preset()` sozinho não
+    redimensiona um controle criado em código: use `set_anchors_and_offsets_preset()`.
+28. **Toda saída passa por `Main._quit()`**, que para os sons e espera 10 frames. Sair com um laço
+    tocando deixa "resources still in use at exit" (a limpeza do servidor de áudio é por frame do laço
+    principal, não por tempo). Não chame `get_tree().quit()` direto.
+29. **Evento de som não toca na hora**: entra numa fila e passa por um teto de 11 por segundo, com
+    prioridade para o que se solta e quebra sobre a pancada comum. Com o tornado em cima do vilarejo o
+    `DebrisManager` emite centenas de `piece_hit` por segundo; tocar todos custava as 12 vozes o tempo
+    todo e virava chiado.
+30. **Os laços de áudio são periódicos por construção** (ruído montado no domínio da frequência em
+    `gen_audio.py`): não ponha fade nem crossfade neles. O laço vem do `.wav.import`
+    (`edit/loop_mode=2`, `compress/mode=0`); reimportar com os padrões tira o laço do arquivo (o
+    `SoundManager` o religa em código, mas com QOA).
+31. **A chuva é desenhada antes do raymarch** (passe transparente, sem profundidade): a gota entre a
+    câmera e o funil é escurecida por ele como se estivesse atrás. Escrever profundidade abria buracos
+    no funil na resolução reduzida do raymarch. O raio é opaco e escreve profundidade de propósito.
+32. **A chuva tem uma terceira cópia, reduzida, do modelo do vórtice** (`model_wind()` em
+    `rain.gdshader`: só ambiente, giro e translação), usada fora da caixa. É cosmética: não a "conserte"
+    para ficar igual à armadilha 2, e não tire força nenhuma dela.
+33. **Engasgos de ~140 ms existem desde antes da fase 4** (vários nos primeiros 6 s e um par por volta
+    dos 21 s, com ou sem chuva, som e cabos; medidos na base com o mesmo instrumento). A linha `PERF`
+    agora traz `pior frame`. É assunto da fase 5, não regressão da 4.

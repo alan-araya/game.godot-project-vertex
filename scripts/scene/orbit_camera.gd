@@ -74,6 +74,11 @@ func _unhandled_input(event: InputEvent) -> void:
 					_goal_distance = minf(max_distance, _goal_distance / zoom_step)
 	elif event is InputEventMouseMotion:
 		var mm := event as InputEventMouseMotion
+		# o botão pode ter sido solto em cima de um painel da interface (que engole o evento)
+		if _dragging and not (mm.button_mask & MOUSE_BUTTON_MASK_LEFT):
+			_dragging = false
+		if _panning and not (mm.button_mask & (MOUSE_BUTTON_MASK_RIGHT | MOUSE_BUTTON_MASK_MIDDLE)):
+			_panning = false
 		var height := maxf(get_viewport().get_visible_rect().size.y, 1.0)
 		if _dragging:
 			# uma altura de tela arrastada = uma volta inteira

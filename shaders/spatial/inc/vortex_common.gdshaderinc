@@ -11,6 +11,8 @@ global uniform vec3 wind_box_min;
 global uniform vec3 wind_box_size;
 global uniform vec3 wind_sun_dir;
 global uniform float wind_time;
+// quanto o chão já molhou com a chuva (0 seco .. 1 encharcado): RainParticles.wetness
+global uniform float rain_wet;
 
 // O kernel light_shadow.comp marcha 110 m na direção do sol a partir de cada célula.
 const float SHADOW_REACH = 110.0;

@@ -14,6 +14,20 @@ extends Node3D
 ##   --cam=wide|street|chase|top|cinema|close|trees   câmera inicial
 ##   --cam-at=x,y,z --cam-to=x,y,z posição e alvo da câmera (passa por cima de --cam)
 ##   --hud=0                       esconde o HUD
+##   --menu / --no-menu            força ou dispensa a tela inicial (sem argumentos de cena ela aparece;
+##                                 com --ef, --hurricane, --shot, --selftest, --profile ou --quit-after, não)
+##   --panel                       já abre com o painel de ajustes (tecla G)
+##   --mute / --sound              sem som / com som (as execuções automáticas, com --selftest,
+##                                 --quit-after ou --quit-after-shot, já começam mudas; tecla M)
+##   --no-sound                    não monta o som (para medir o custo dele)
+##   --lightning-every=S           intervalo médio entre relâmpagos (padrão 10 s)
+##   --panel-test                  depuração: mexe nos sliders do painel por código e imprime o resultado
+##   --rain=X --hail=X             chuva (0 desliga, 1 padrão) e granizo fixo (0..1; sem isso, em episódios)
+##   --no-rain --no-cables         desliga a chuva e o granizo, ou os cabos dos postes
+##   --lightning-at=S[,graus,m]    força um raio aos S segundos (rumo e distância opcionais)
+##   --lightning-hold=S            depuração: segura o raio aceso por S segundos (para o screenshot)
+##   --audio-dump=<wav>            depuração: grava a saída de áudio (depois do limitador) e salva ao sair
+##   --menu-test=ef|hurricane,N,q  depuração: abre a tela inicial e "clica" em começar depois de 2 s
 ##   --time-scale=X                câmera lenta (0.25) ou acelerado
 ##   --set=chave=valor,...         parâmetro do solver (chaves de WindSim.u)
 ##   --look=chave=valor,...        parâmetro do raymarch (chaves de WindVolumeEffect.look)
@@ -46,6 +60,22 @@ var village: Village
 var debris: DebrisManager
 var dust: DustParticles
 var bursts: BurstParticles
+var rain: RainParticles
+var bolt: LightningBolt
+var lines: PowerLines
+var sound: SoundManager
+var ui_layer: CanvasLayer
+var panel: TuningPanel
+var menu: StartMenu
+
+## Argumentos que sobrevivem ao recarregar a cena (a tela inicial troca o preset de
+## qualidade recarregando tudo): passam por cima dos da linha de comando.
+static var restart_args: Dictionary = {}
+
+## pico do vento em relação ao chão pedido ao modelo (m/s): o do preset da classe, ou o do painel
+var peak_target := 66.5
+## intervalo médio entre relâmpagos (s)
+var lightning_interval := 10.0
 
 var sim_time := 0.0
 var time_scale := 1.0
@@ -67,6 +97,11 @@ var _profile_clock := 0.0
 var _phys_sum := 0.0
 var _phys_max := 0.0
 var _phys_n := 0
+## frame mais longo (s) desde a última linha PERF
+var _worst_frame := 0.0
+## tempo de render do viewport (ms, medido pelo Godot) somado desde a última linha PERF
+var _render_cpu := 0.0
+var _render_gpu := 0.0
 var _shot_done := false
 var _shot_busy := false
 var _shot_index := 0
@@ -76,6 +111,16 @@ var _flash := 0.0
 var _next_flash := 6.0
 var _selftest_done := false
 var _rng := RandomNumberGenerator.new()
+## sorteios dos raios: gerador próprio, para não mexer na sequência de `_rng`
+var _bolt_rng := RandomNumberGenerator.new()
+var _forced_strike := -1.0
+var _strikes := 0
+var _hurricane_category := 3
+## classe escolhida pelo usuário (o painel pode levar `model.ef` para outra ao mexer no pico)
+var _chosen_ef := 3
+var _menu_test_done := false
+var _quitting := false
+var _panel_test_done := false
 ## sombra do volume (WindSim.shadow_tex) vista pelos shaders da cena
 var _shadow_texture: Texture3DRD
 
@@ -83,10 +128,18 @@ var _shadow_texture: Texture3DRD
 func _ready() -> void:
 	var t0 := Time.get_ticks_msec()
 	args = _parse_args()
+	if not restart_args.is_empty():
+		args.merge(restart_args, true)
+		restart_args = {}
 	quality = SimConfig.preset(str(args.get("q", "high")))
 	time_scale = float(args.get("time-scale", 1.0))
 	_profile_every = float(args.get("profile", 0.0))
+	if _profile_every > 0.0:
+		RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), true)
 	_rng.seed = int(args.get("seed", 7))
+	_bolt_rng.seed = int(args.get("seed", 7)) * 7919 + 3
+	if args.has("lightning-at"):
+		_forced_strike = float(str(args["lightning-at"]).split(",")[0])
 
 	kit = GpuKit.new()
 	if not kit.ok:
@@ -96,8 +149,11 @@ func _ready() -> void:
 	# ---- modelo do vórtice --------------------------------------------------
 	model = TornadoModel.new()
 	model.apply_ef(int(args.get("ef", 3)))
+	peak_target = float(TornadoModel.EF_PRESETS[model.ef].peak)
+	_chosen_ef = model.ef
 	if args.has("hurricane"):
-		model.apply_hurricane(int(args.hurricane))
+		_hurricane_category = int(args.hurricane)
+		model.apply_hurricane(_hurricane_category)
 	_place_storm()
 
 	# ---- simulação -----------------------------------------------------------
@@ -146,11 +202,33 @@ func _ready() -> void:
 		dust.setup(quality)
 		BurstParticles.bind_wind(dust, sim.vel_texture)
 		BurstParticles.bind_wind(bursts, sim.vel_texture)
+		if not args.has("no-rain") and not args.has("selftest"):
+			rain = RainParticles.new()
+			add_child(rain)
+			rain.setup(quality, sim.vel_texture)
+			rain.rain_gain = float(args.get("rain", 1.0))
+			if args.has("hail"):
+				rain.hail_override = float(args.hail)
+
+	# ---- raio e som ----------------------------------------------------------
+	bolt = LightningBolt.new()
+	add_child(bolt)
+	bolt.hold = float(args.get("lightning-hold", 0.0))
+	sound = SoundManager.new()
+	add_child(sound)
+	var quiet := args.has("mute") or ((args.has("selftest") or args.has("quit-after") or args.has("quit-after-shot")) and not args.has("sound"))
+	sound.setup(debris, quiet, str(args.get("audio-dump", "")), not args.has("no-sound"))
+	lightning_interval = float(args.get("lightning-every", lightning_interval))
 
 	if not args.has("no-village") and not args.has("selftest"):
 		village = Village.new()
 		village.name = "Village"
 		add_child(village)
+		if not args.has("no-cables"):
+			lines = PowerLines.new()
+			add_child(lines)
+			# o vilarejo refeito (tecla R) refaz os cabos
+			village.built.connect(func() -> void: lines.build(village.poles))
 		village.build(debris, int(args.get("detail", 2)), int(args.get("seed", 7)))
 
 	# ---- raymarch --------------------------------------------------------------
@@ -176,19 +254,36 @@ func _ready() -> void:
 	if str(args.get("hud", "1")) == "0":
 		hud_layer.visible = false
 
+	# ---- painel de ajustes e tela inicial (camada própria, por cima do HUD) ----
+	ui_layer = CanvasLayer.new()
+	ui_layer.name = "UI"
+	ui_layer.layer = 2
+	add_child(ui_layer)
+	panel = TuningPanel.new()
+	ui_layer.add_child(panel)
+	panel.setup(self)
+	panel.visible = args.has("panel")
+
 	_apply_camera_arg(str(args.get("cam", "wide")))
 	if args.has("cam-at") and args.has("cam-to"):
 		camera.cinematic = false
 		camera.place(_vec3_arg(str(args["cam-at"])), _vec3_arg(str(args["cam-to"])))
+	if _menu_wanted():
+		_open_menu()
 
 	print("Vortex: preset %s · grade %dx%dx%d (%.1f M células, h = %.2f m) · %s · GPU %s · shaders em %d ms" % [
 		quality.name, sim.grid.x, sim.grid.y, sim.grid.z, sim.cells / 1e6, sim.cell, _storm_label(),
 		RenderingServer.get_video_adapter_name(), Time.get_ticks_msec() - t0])
+	# fechar a janela também passa por _quit()
+	get_tree().auto_accept_quit = false
 	_booted = true
 
 
 func _exit_tree() -> void:
 	_booted = false
+	if sound != null:
+		sound.finish()
+	RenderingServer.global_shader_parameter_set(&"rain_wet", 0.0)
 	for key: StringName in [&"wind_vel", &"wind_noise", &"wind_shadow"]:
 		RenderingServer.global_shader_parameter_set(key, RID())
 	if _shadow_texture != null:
@@ -265,14 +360,111 @@ func _respawn_storm() -> void:
 	model.intensity = 0.0
 
 
+## Toda saída passa por aqui: para os sons e dá alguns frames para o servidor de áudio
+## soltar os laços (sair com um laço tocando deixa o stream "em uso" no fim do processo; a
+## limpeza é feita por frame do laço principal, não por tempo).
+func _quit(code: int = 0) -> void:
+	if _quitting:
+		return
+	_quitting = true
+	if sound != null:
+		sound.finish()
+	for i in 10:
+		await get_tree().process_frame
+	get_tree().quit(code)
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_CLOSE_REQUEST:
+		_quit()
+
+
+## A tela inicial aparece quando o programa abre sem argumentos de cena. As execuções
+## automáticas (testes, medições, screenshots) nunca param nela.
+func _menu_wanted() -> bool:
+	if args.has("no-menu"):
+		return false
+	if args.has("menu") or args.has("menu-test"):
+		return true
+	for key: String in ["ef", "hurricane", "shot", "selftest", "profile", "quit-after"]:
+		if args.has(key):
+			return false
+	return true
+
+
+func _open_menu() -> void:
+	menu = StartMenu.new()
+	ui_layer.add_child(menu)
+	menu.setup(str(quality.name), model.ef)
+	menu.start_requested.connect(_on_start)
+	# a cena roda ao fundo com a câmera automática
+	camera.cinematic = true
+	hud_layer.visible = false
+	panel.visible = false
+	print("Tela inicial aberta (Enter começa; --no-menu dispensa)")
+
+
+func _on_start(kind: String, level: int, quality_name: String) -> void:
+	print("Tela inicial: %s %d, preset %s" % [kind, level, quality_name])
+	if quality_name != str(quality.name):
+		# outra grade: tudo da GPU é refeito, então a cena é recarregada com a escolha
+		restart_args = {"q": quality_name, kind: str(level), "no-menu": true}
+		sound.finish()
+		get_tree().reload_current_scene.call_deferred()
+		return
+	menu.queue_free()
+	menu = null
+	hud_layer.visible = str(args.get("hud", "1")) != "0"
+	if kind == "hurricane":
+		_hurricane_category = level
+		model.apply_hurricane(level)
+		print("Tempestade: " + _storm_label())
+	else:
+		model.mode = 0
+		set_ef(level)
+	_place_storm()
+	model.intensity = 0.0
+	if village != null and debris.released_total > 0:
+		village.rebuild()
+	_apply_camera_arg(str(args.get("cam", "wide")))
+	panel.refresh()
+
+
+## Refaz a bisseção do vmax para o pico pedido (o painel chama depois de mexer no pico,
+## no raio, na razão de giro, na translação ou nos subvórtices).
+func recalibrate() -> void:
+	if model.mode != 0:
+		return
+	model.calibrate_peak(peak_target)
+	model.ef = clampi(TornadoModel.ef_of(peak_target), 0, 5)
+
+
+func set_translation_speed(speed: float) -> void:
+	var dir := model.translation.normalized() if model.translation.length() > 0.01 else Vector3(1.0, 0.0, 0.0)
+	model.translation = dir * speed
+	_still = speed < 0.01
+
+
+## Volta a tempestade ao preset da classe (ou da categoria) atual.
+func restore_storm() -> void:
+	if model.mode == 1:
+		model.apply_hurricane(_hurricane_category)
+	else:
+		set_ef(_chosen_ef)
+
+
 func set_ef(level: int) -> void:
 	var dir := model.translation.normalized()
 	model.apply_ef(level)
+	_chosen_ef = model.ef
+	peak_target = float(TornadoModel.EF_PRESETS[model.ef].peak)
 	if _still:
 		model.translation = Vector3.ZERO
 	elif dir.length() > 0.5:
 		model.translation = dir * float(TornadoModel.EF_PRESETS[model.ef].translation)
 	print("Tempestade: " + _storm_label())
+	if panel != null:
+		panel.refresh()
 
 
 func _apply_camera_arg(cam_name: String) -> void:
@@ -301,19 +493,34 @@ func _unhandled_input(event: InputEvent) -> void:
 	if not (event is InputEventKey) or not event.pressed or event.echo:
 		return
 	var key := (event as InputEventKey).physical_keycode
+	if menu != null:
+		# com a tela inicial aberta só valem Enter e Esc
+		if key == KEY_ENTER or key == KEY_KP_ENTER:
+			menu.confirm()
+		elif key == KEY_ESCAPE:
+			_quit()
+		return
 	match key:
 		KEY_0, KEY_1, KEY_2, KEY_3, KEY_4, KEY_5:
 			if model.mode == 1:
-				model.apply_hurricane(key - KEY_0)
+				_hurricane_category = key - KEY_0
+				model.apply_hurricane(_hurricane_category)
+				panel.refresh()
 				print("Tempestade: " + _storm_label())
 			else:
 				set_ef(key - KEY_0)
 		KEY_T:
 			model.mode = 0
-			set_ef(model.ef)
+			set_ef(_chosen_ef)
 		KEY_U:
+			_hurricane_category = 3
 			model.apply_hurricane(3)
+			panel.refresh()
 			print("Tempestade: " + _storm_label())
+		KEY_G:
+			panel.toggle()
+		KEY_M:
+			sound.set_muted(not sound.muted)
 		KEY_SPACE:
 			paused = not paused
 		KEY_F:
@@ -336,7 +543,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		KEY_BRACKETRIGHT:
 			time_scale = minf(2.0, time_scale * 2.0)
 		KEY_ESCAPE:
-			get_tree().quit()
+			_quit()
 
 
 ## Setas: o usuário dirige o tornado.
@@ -388,6 +595,7 @@ func _process(delta: float) -> void:
 		return
 	_clock += delta
 	_frames += 1
+	_worst_frame = maxf(_worst_frame, delta)
 	_steer(delta)
 
 	var steps := 0
@@ -405,6 +613,11 @@ func _process(delta: float) -> void:
 			RenderingServer.call_on_render_thread(probe.request_gpu)
 	debris.time_scale = 0.0 if paused else time_scale
 
+	if menu != null and args.has("menu-test") and not _menu_test_done and _clock > 2.0:
+		_menu_test()
+	if args.has("panel-test") and not _panel_test_done and _clock > 6.0:
+		_panel_test_done = true
+		panel.self_test()
 	_lightning(delta)
 	volume.sync_model(model)
 	volume.post_time = sim_time
@@ -421,24 +634,58 @@ func _process(delta: float) -> void:
 		camera._goal_target = camera.target
 	camera.update(delta, sim_time)
 
+	# ---- atmosfera e som (depois da câmera: a chuva e o ouvinte andam com ela) ----
+	var listener := camera.global_position
+	if rain != null:
+		rain.update(steps * SIM_DT, delta, model, camera, _flash)
+	if lines != null:
+		lines.update(steps * SIM_DT)
+	sound.update(delta, camera, model, probe.wind_at(listener).length(),
+		rain.rate_at_camera if rain != null else 0.0, rain.hail_at_camera if rain != null else 0.0, 0.0 if paused else time_scale)
+
 	_measure(delta)
 	hud.set_state(self)
 	if args.has("selftest"):
 		_selftest()
 	_auto_shot()
 	if args.has("quit-after") and _clock >= float(args["quit-after"]):
-		get_tree().quit()
+		_quit()
 
 
+## Relâmpago: sorteia a descarga, acende o raio (LightningBolt) e o clarão, que vem da
+## direção dele, e agenda o trovão com o atraso da distância.
 func _lightning(delta: float) -> void:
-	_flash = maxf(0.0, _flash - delta * 5.0)
 	_next_flash -= delta
-	if _next_flash <= 0.0:
-		_next_flash = _rng.randf_range(5.0, 16.0)
-		_flash = _rng.randf_range(0.5, 1.0)
-	# dois pulsos por relâmpago
-	var pulse := _flash * (0.6 + 0.4 * sin(_clock * 70.0))
-	world.set_flash(pulse * pulse)
+	var forced := _forced_strike >= 0.0 and _clock >= _forced_strike
+	if forced or (_next_flash <= 0.0 and not args.has("selftest")):
+		_next_flash = _bolt_rng.randf_range(0.5, 1.5) * lightning_interval
+		var bearing := -1.0
+		var range_m := -1.0
+		if forced:
+			_forced_strike = -1.0
+			var parts := str(args["lightning-at"]).split(",")
+			if parts.size() >= 3:
+				bearing = deg_to_rad(float(parts[1]))
+				range_m = float(parts[2])
+		var around := camera.global_position
+		bolt.strike(_bolt_rng, around, float(sim.u.cloud_base), bearing, range_m)
+		world.aim_flash(bolt.light_point(), camera.target)
+		sound.thunder(bolt.distance, bolt.light_point())
+		_strikes += 1
+	# o clarão segue os pulsos do raio; de longe ilumina menos (220 m / distância: estimativa)
+	_flash = bolt.update(delta) * clampf(220.0 / maxf(bolt.distance, 1.0), 0.3, 1.0)
+	world.set_flash(_flash)
+
+
+## Depuração (--menu-test=ef,4,medium): escolhe na tela inicial e começa, como um clique.
+func _menu_test() -> void:
+	_menu_test_done = true
+	var parts := str(args["menu-test"]).split(",")
+	if parts.size() == 3:
+		menu.kind = parts[0]
+		menu.level = int(parts[1])
+		menu.quality = parts[2]
+	menu.confirm()
 
 
 func _measure(dt: float) -> void:
@@ -452,15 +699,27 @@ func _measure(dt: float) -> void:
 		_sim_steps = 0
 	if _profile_every > 0.0:
 		_profile_clock += dt
+		var viewport_rid := get_viewport().get_viewport_rid()
+		_render_cpu += RenderingServer.viewport_get_measured_render_time_cpu(viewport_rid)
+		_render_gpu += RenderingServer.viewport_get_measured_render_time_gpu(viewport_rid)
 		var phys := Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0
 		_phys_sum += phys
 		_phys_max = maxf(_phys_max, phys)
 		_phys_n += 1
 		if _profile_clock >= _profile_every:
 			_profile_clock = 0.0
-			print("PERF t=%.1fs fps=%.1f sim=%.1f Hz volume=%dx%d sonda=%d (atraso %d passos) | %s" % [
-				_clock, fps, sim_rate, volume.volume_size.x, volume.volume_size.y, probe.readbacks, probe.latency_frames, _gpu_times()])
+			var frames := maxf(_phys_n, 1.0)
+			print("PERF t=%.1fs fps=%.1f sim=%.1f Hz volume=%dx%d sonda=%d (atraso %d passos) | %s · pior frame %.0f ms · render méd cpu %.2f gpu %.2f ms" % [
+				_clock, fps, sim_rate, volume.volume_size.x, volume.volume_size.y, probe.readbacks, probe.latency_frames, _gpu_times(), _worst_frame * 1000.0,
+				_render_cpu / frames, _render_gpu / frames])
+			_worst_frame = 0.0
+			_render_cpu = 0.0
+			_render_gpu = 0.0
 			print("WORLD %s" % debris.stats_line())
+			print("SOM %s" % sound.cpu_line())
+			print("ATMOSFERA chuva na câmera %.2f · granizo %.2f · chão molhado %.2f · raios %d · cabos arrebentados %d de %d" % [
+				rain.rate_at_camera if rain != null else 0.0, rain.hail_at_camera if rain != null else 0.0, rain.wetness if rain != null else 0.0,
+				_strikes, lines.broken if lines != null else 0, lines.spans.size() if lines != null else 0])
 			if args.has("diag"):
 				var d := sim.measure()
 				print("DIAG divergência RMS antes=%.4f depois=%.4f 1/s (sobra %.1f%%) · vento máximo na grade %.1f m/s · %d células" % [
@@ -475,7 +734,9 @@ func _gpu_times() -> String:
 	for i in count - 1:
 		var ms := float(rd.get_captured_timestamp_gpu_time(i + 1) - rd.get_captured_timestamp_gpu_time(i)) / 1e6
 		if ms >= 0.3:
-			parts.append("%s %.1f" % [rd.get_captured_timestamp_name(i), ms])
+			# com a medição de render ligada o Godot põe as suas marcas: a do viewport é a cena
+			var mark := rd.get_captured_timestamp_name(i)
+			parts.append("%s %.1f" % ["cena" if mark.begins_with("vp_begin") else mark, ms])
 	parts.append("process %.1f" % (Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0))
 	parts.append("physics %.1f" % (Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0))
 	# o valor acima é o do último frame; estes são a média e o pico do intervalo
@@ -542,7 +803,7 @@ func _selftest() -> void:
 	failures += 0 if ok_max else 1
 	print("SELFTEST vento máximo na grade %.1f m/s (vmax do modelo %.1f) -> %s" % [d.vmax, model.vmax, "ok" if ok_max else "FALHOU"])
 	print("SELFTEST %s (%d falhas) · fps %.1f · sim %.1f Hz" % ["PASSOU" if failures == 0 else "FALHOU", failures, fps, sim_rate])
-	get_tree().quit(0 if failures == 0 else 1)
+	_quit(0 if failures == 0 else 1)
 
 
 func _auto_shot() -> void:
@@ -561,7 +822,7 @@ func _auto_shot() -> void:
 	var err := image.save_png(path)
 	print("SHOT %s (%dx%d) err=%d fps=%.1f sim=%.1f Hz" % [path, image.get_width(), image.get_height(), err, fps, sim_rate])
 	if args.has("quit-after-shot"):
-		get_tree().quit()
+		_quit()
 
 
 ## Série de screenshots numa execução só (para acompanhar a simulação no tempo).
@@ -584,4 +845,4 @@ func _auto_shot_series() -> void:
 	if _shot_index >= _shot_times.size():
 		_shot_done = true
 		if args.has("quit-after-shot"):
-			get_tree().quit()
+			_quit()

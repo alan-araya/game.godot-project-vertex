@@ -56,6 +56,13 @@ const RELEASE_GRACE := 30
 ## cor dos cacos de vidro
 const GLASS_COLOR := Color(0.78, 0.88, 0.92)
 
+## Eventos para o som (fase 4). Só avisam: nada da física depende de quem escuta.
+## `kind` é Piece.Kind; a massa em kg; `dv` a variação brusca de velocidade (m/s).
+signal piece_released(position: Vector3, kind: int, mass: float)
+signal piece_broken(position: Vector3, kind: int, mass: float)
+signal piece_hit(position: Vector3, mass: float, dv: float)
+signal glass_shattered(position: Vector3)
+
 var probe: WindProbe
 var model: TornadoModel
 var sim: WindSim
@@ -249,6 +256,7 @@ func _shed_branches(s: Structure) -> void:
 func _glass_bursts(s: Structure) -> void:
 	for p in s.shattered:
 		glass_broken += 1
+		glass_shattered.emit(p.position())
 		if bursts != null:
 			for window in p.windows:
 				if is_instance_valid(window):
@@ -288,6 +296,7 @@ func _on_released(p: Piece) -> void:
 		else:
 			trees_uprooted += 1
 	var where := p.position()
+	piece_released.emit(where, p.kind, p.mass)
 	var wind := probe.wind_at(where + Vector3(0.0, 2.0, 0.0))
 	if first_release_wind <= 0.0:
 		first_release_wind = p.peak_wind
@@ -449,6 +458,7 @@ func _impact(p: Piece, body: RigidBody3D, pos: Vector3, index: int) -> bool:
 	var dv := minf(push.length(), (vel - before).length())
 	if dv < Fracture.MISSILE_MIN_DV:
 		return false
+	piece_hit.emit(pos, p.mass, dv)
 	if enable_missiles and Fracture.is_missile(before.length(), dv):
 		_missile(p, pos, before, push, dv, ticks * _delta)
 	if enable_breaks and p.breaks_left > 0 and Fracture.breaks(dv) and index >= 0:
@@ -475,6 +485,7 @@ func _shatter(p: Piece, pos: Vector3, vel: Vector3, dv: float, index: int) -> bo
 	_break_budget -= 1
 	breaks_total += 1
 	fragments_total += parts.size()
+	piece_broken.emit(pos, p.kind, p.mass)
 	if p.fragment:
 		fragments.erase(p)
 	for part in parts:

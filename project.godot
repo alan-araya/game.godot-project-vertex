@@ -70,3 +70,7 @@ wind_sun_dir={
 "type": "vec3",
 "value": Vector3(-0.56, 0.33, 0.76)
 }
+rain_wet={
+"type": "float",
+"value": 0.0
+}

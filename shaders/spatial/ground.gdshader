@@ -132,11 +132,26 @@ void fragment() {
 	// grama deitada: a normal vira para onde o vento empurra
 	n_world = normalize(n_world + vec3(dir.x, 0.0, dir.y) * flat_grass * 0.35 * (1.0 - road));
 
+	// ---- chuva: o chão molhado escurece e brilha (rain_wet: 0 seco .. 1 encharcado) ----
+	// O asfalto molha primeiro e junta lâmina d'água nas partes baixas (o ruído médio faz as
+	// vezes do relevo); a terra vira lama escura; a grama só perde um pouco de aspereza.
+	float wet = rain_wet;
+	float sheet = wet * smoothstep(0.35, 0.75, mid * 0.6 + meso * 0.4 + (1.0 - wet) * 0.3);
+	float wet_road = road * wet;
+	float wet_soil = soil_mix * (1.0 - road) * wet;
+	col *= 1.0 - 0.42 * wet_road - 0.38 * wet_soil - 0.12 * wet * (1.0 - road) * (1.0 - soil_mix);
+	// a lâmina d'água alisa o relevo fino
+	n_world = normalize(mix(n_world, vec3(0.0, 1.0, 0.0), 0.8 * sheet * road));
+
 	vol = volume_shadow(world_pos);
 	ALBEDO = col;
 	NORMAL = normalize(mat3(VIEW_MATRIX) * n_world);
-	ROUGHNESS = mix(0.95, 0.78 - 0.1 * wheel, road);
-	SPECULAR = mix(0.2, 0.35, road);
+	float rough = mix(0.95, 0.78 - 0.1 * wheel, road);
+	rough = mix(rough, mix(0.34, 0.07, sheet), wet_road);
+	rough = mix(rough, 0.45, wet_soil);
+	rough -= 0.15 * wet * (1.0 - road) * (1.0 - soil_mix);
+	ROUGHNESS = rough;
+	SPECULAR = mix(mix(0.2, 0.35, road), 0.5, max(wet_road, wet_soil));
 	AO = mix(1.0, vol.y, 0.6);
 }
 

@@ -25,6 +25,7 @@ const TUNABLES: Array = [
 	["cond_rate", "condensação (1/s)", 0.1, 8.0], ["cond_fade", "evaporação (1/s)", 0.05, 4.0],
 	["dust_rate", "poeira levantada", 0.0, 3.0], ["dust_wind", "vento que levanta poeira (m/s)", 4.0, 40.0],
 	["dust_fall", "queda da poeira (m/s)", 0.0, 6.0], ["dust_fade", "dissipação da poeira (1/s)", 0.0, 1.0],
+	["dust_base", "poeira na base do funil (1/s)", 0.0, 8.0],
 ]
 
 const MAX_PUFFS := 8
@@ -54,6 +55,12 @@ var u: Dictionary = {
 	"dust_fall": 1.5,
 	"dust_fade": 0.2,
 	"smoke_fade": 0.25,
+	# nuvem de detritos na base do funil (fase 4): fonte extra onde o vento junto ao chão passa de ~40 m/s
+	"dust_base": 1.5,
+	# base da nuvem (m). O funil condensa onde o déficit de pressão cobre a coluna de ar até
+	# ela: daqui o valor vai para dens_sources.comp (este bloco), para o raymarch
+	# (WindVolumeEffect lê esta mesma chave) e para TornadoModel.funnel_radius (o HUD passa).
+	"cloud_base": SimConfig.CLOUD_BASE,
 }
 
 var vel: Array[RID] = []
@@ -170,10 +177,11 @@ func _pack_params() -> PackedByteArray:
 		m.tilt.x, m.tilt.y, m.two_cell, float(m.subvortices),
 		m.ambient.x, m.ambient.y, m.ambient.z, float(m.mode),
 		u.nudge, u.confine, u.turbulence, m.hand,
-		u.ground_drag, m.roughness, SimConfig.CLOUD_BASE, m.intensity,
+		u.ground_drag, m.roughness, u.cloud_base, m.intensity,
 		m.sub_phase, m.sub_orbit, m.sub_strength, u.gust,
 		u.cond_rate, u.dust_rate, u.dust_wind, u.dust_fall,
 		u.cond_fade, u.dust_fade, u.smoke_fade, float(_puffs.size()),
+		u.dust_base, 0.0, 0.0, 0.0,
 	])
 	for i in MAX_PUFFS:
 		var p := _puffs[i] if i < _puffs.size() else Vector4.ZERO

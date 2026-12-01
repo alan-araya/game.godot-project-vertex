@@ -30,10 +30,10 @@ const RENDER_RADIUS := 900.0
 const SUN_DIR := Vector3(-0.56, 0.33, 0.76)
 
 const PRESETS: Dictionary = {
-	"low": {"grid": Vector3i(96, 48, 96), "jacobi": 20, "steps": 40, "scale": 0.5, "max_width": 800, "dust": 20000, "leaves": 2000},
-	"medium": {"grid": Vector3i(128, 64, 128), "jacobi": 24, "steps": 56, "scale": 0.5, "max_width": 960, "dust": 40000, "leaves": 4000},
-	"high": {"grid": Vector3i(192, 96, 192), "jacobi": 30, "steps": 72, "scale": 0.6, "max_width": 1152, "dust": 80000, "leaves": 6000},
-	"ultra": {"grid": Vector3i(224, 112, 224), "jacobi": 24, "steps": 96, "scale": 0.66, "max_width": 1280, "dust": 140000, "leaves": 8000},
+	"low": {"grid": Vector3i(96, 48, 96), "jacobi": 20, "steps": 40, "scale": 0.5, "max_width": 800, "dust": 20000, "leaves": 2000, "rain": 8000, "hail": 300},
+	"medium": {"grid": Vector3i(128, 64, 128), "jacobi": 24, "steps": 56, "scale": 0.5, "max_width": 960, "dust": 40000, "leaves": 4000, "rain": 16000, "hail": 600},
+	"high": {"grid": Vector3i(192, 96, 192), "jacobi": 30, "steps": 72, "scale": 0.6, "max_width": 1152, "dust": 80000, "leaves": 6000, "rain": 32000, "hail": 1000},
+	"ultra": {"grid": Vector3i(224, 112, 224), "jacobi": 24, "steps": 96, "scale": 0.66, "max_width": 1280, "dust": 140000, "leaves": 8000, "rain": 56000, "hail": 1600},
 }
 
 

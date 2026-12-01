@@ -35,6 +35,8 @@ func _run() -> void:
 	_test_glass()
 	print("== destruição fina: míssil de vento ==")
 	_test_missile()
+	print("== atmosfera (fase 4): chuva, raio, cabos, som ==")
+	_test_atmosphere()
 	print("")
 	print("TESTES: %d verificações, %d falhas -> %s" % [_checks, _failures, "PASSOU" if _failures == 0 else "FALHOU"])
 	quit(0 if _failures == 0 else 1)
@@ -495,3 +497,52 @@ func _test_missile() -> void:
 	var third := _glass_house(180.0, Village.V_GLASS)
 	gone = third.hit(third.pieces[0], Fracture.missile_damage(Fracture.MISSILE_MASS, Fracture.MISSILE_SPEED, third.pieces[0].strength))
 	_check(gone.size() == 2 and third.done, "impacto com a energia do ensaio: a parede se solta na hora e leva o telhado que ela apoiava")
+
+
+# ---- atmosfera (fase 4) ---------------------------------------------------------------
+
+func _test_atmosphere() -> void:
+	# raio: deslocamento do ponto médio
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 11
+	var a := Vector3(40.0, 240.0, -30.0)
+	var b := Vector3(10.0, 0.0, 20.0)
+	var channel := LightningBolt._fractal(rng, a, b, 6, 0.16)
+	var length := 0.0
+	for i in channel.size() - 1:
+		length += channel[i].distance_to(channel[i + 1])
+	var straight := a.distance_to(b)
+	_check(channel.size() == 65 and channel[0] == a and channel[64] == b, "raio: 6 níveis de ponto médio dão 65 pontos, com as duas pontas no lugar")
+	_check(length > straight * 1.05 and length < straight * 2.0, "raio: o canal quebrado mede %.0f m para %.0f m em linha reta (entre 1,05 e 2 vezes)" % [length, straight])
+
+	# chuva: fundo fraco longe do tornado, cheia em volta dele e no furacão
+	var rain := RainParticles.new()
+	var model := TornadoModel.new()
+	model.apply_ef(3)
+	model.center = Vector3.ZERO
+	model.intensity = 1.0
+	var far := rain.rate_at(Vector3(900.0, 0.0, 0.0), model)
+	var near := rain.rate_at(Vector3(20.0, 0.0, 0.0), model)
+	_check(_near(far, RainParticles.TORNADO_BASE, 0.01) and near > 0.95, "chuva do tornado: %.2f longe do funil, %.2f junto dele" % [far, near])
+	model.apply_hurricane(1)
+	var cat1 := rain.rate_at(Vector3(900.0, 0.0, 0.0), model)
+	_check(_near(cat1, 1.0, 0.01) and rain.hail_level(model) == 0.0, "furacão de categoria 1: chuva cheia em todo lugar (%.2f) e sem granizo" % cat1)
+	rain.rain_gain = 0.0
+	_check(rain.rate_at(Vector3.ZERO, model) == 0.0, "ganho de chuva em zero desliga a chuva")
+	rain.free()
+
+	# cabos: a constante do shader (tan θ = U² / 408) sai do arrasto e do peso do fio
+	var drag_per_u2 := 0.5 * SimConfig.RHO_AIR * 1.0 * 0.012        # ½·ρ·C_d·d (N/m por (m/s)²)
+	var weight := 0.3 * SimConfig.GRAVITY                            # m·g (N/m)
+	_check(_near(weight / drag_per_u2, 408.0, 2.0), "cabo: peso / arrasto por U² = %.0f (o shader usa 408); a 20 m/s o fio desvia %.0f°" % [
+		weight / drag_per_u2, rad_to_deg(atan(400.0 / 408.0))])
+	var lines := PowerLines.new()
+	var arrays := lines._mesh.surface_get_arrays(0)
+	var vertex_count: int = (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+	_check(vertex_count == PowerLines.OFFSETS.size() * (PowerLines.SEGMENTS + 1) * 2, "cabo: uma malha de %d vértices serve a todos os vãos (4 fios)" % vertex_count)
+	lines.free()
+
+	# som: o trovão atrasa pela distância e peça pesada soa mais grave
+	_check(_near(510.0 / SoundManager.SOUND_SPEED, 1.5, 1.0e-6), "trovão de um raio a 510 m chega 1,5 s depois do clarão")
+	_check(SoundManager._mass_pitch(1500.0) < SoundManager._mass_pitch(80.0) and SoundManager._mass_pitch(80.0) < SoundManager._mass_pitch(5.0),
+		"tom dos impactos: carro %.2f, painel %.2f, tábua %.2f" % [SoundManager._mass_pitch(1500.0), SoundManager._mass_pitch(80.0), SoundManager._mass_pitch(5.0)])

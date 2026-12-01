@@ -60,6 +60,22 @@ void main() {
 		float patchy = noise_a(w / 23.0 + vec3(0.0, TIME * 0.03, 0.0)) * 1.4 + 0.2;
 		d.g += DUST_RATE * min(lift, 8.0) * patchy * DT;
 	}
+	// ---- nuvem de detritos na base do funil ---------------------------------------
+	// Em tornado forte, o canto do escoamento (onde o influxo rente ao chão vira para cima)
+	// arranca terra e entulho numa nuvem baixa e densa em volta do núcleo. A saltação acima
+	// só semeia a primeira célula; aqui a fonte ocupa a camada de influxo inteira e só
+	// existe onde o vento horizontal é forte (entra a 38 m/s, cheia a 56 m/s: num EF3 é um anel
+	// de ~2 raios do núcleo, num EF1 quase nada;
+	// limiares e taxa são estimativa visual, não há medida de concentração de detritos).
+	if (MODE < 0.5 && DUST_BASE > 0.0 && w.y - oh < INFLOW_Z * 12.0) {
+		float ub = length(vl.xz);
+		float strong = sstep(38.0, 56.0, ub);
+		if (strong > 0.0) {
+			float low = exp(-max(w.y - oh, 0.0) / (INFLOW_Z * 3.0));
+			float clumps = noise_a(w / 17.0 + vec3(TIME * 0.07, -TIME * 0.13, TIME * 0.05)) * 1.6 + 0.2;
+			d.g += DUST_BASE * strong * low * clumps * DT;
+		}
+	}
 	d.g *= exp(-DUST_FADE * DT);
 	d.g = min(d.g, 4.0);
 

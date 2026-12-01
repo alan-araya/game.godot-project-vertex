@@ -10,12 +10,14 @@ Estado em 01/12/2026: primeira versão jogável. O que já existe está em [FISI
   carros, móveis e objetos soltos.
 - Aerodinâmica de corpo rígido (placa, autorrotação, Magnus, decolagem) e partículas no mesmo vento.
 - Modo furacão (vento reto), presets EF0–EF5 autocalibrados, tornado dirigível.
-- 85 verificações sem GPU + autoteste da GPU.
+- 94 verificações sem GPU + autoteste da GPU.
 - Destruição fina (fase 3): peça solta que quebra, árvore que parte no tronco, míssil de vento, vidro.
+- Atmosfera, som e controle (fase 4): chuva e granizo no vento, raio e trovão, cabos entre os postes,
+  som sintetizado, painel de ajustes ao vivo e tela inicial.
 
 ## Fases até o MVP
 
-A fase 1 é o que está em "Feito" (que já soma as fases 2 e 3). O MVP é a fase 5 fechada: um executável que alguém abre, escolhe a
+A fase 1 é o que está em "Feito" (que já soma as fases 2, 3 e 4). O MVP é a fase 5 fechada: um executável que alguém abre, escolhe a
 tempestade e vê um tornado crível destruir um vilarejo crível, a 60 fps na RTX 4060, com som.
 
 Cada fase termina com: testes sem GPU e `--selftest` passando, medição de desempenho no preset `high`,
@@ -97,12 +99,68 @@ Ficou de fora:
 - O limiar de quebra é um só para todas as peças de madeira; $\eta$ = 0,5 e a energia que solta o painel
   são estimativas sem ensaio por trás.
 
-### Fase 4: atmosfera, som e controle
+### Fase 4: atmosfera, som e controle · feita em 01/12/2026
 
-- Chuva e granizo levados pelo vento, relâmpago com raio visível, poeira mais densa na base do funil.
-- Som: rugido do tornado por distância, vento, madeira quebrando, trovão.
-- Painel de ajustes ao vivo (os `TUNABLES` já declarados) e tela inicial para escolher a tempestade.
-- Cabos entre os postes, que arrebentam.
+Imagens: [chuva na rua](media/fase4-chuva.png), [raio](media/fase4-raio.png),
+[cabos](media/fase4-cabos.png), [painel de ajustes](media/fase4-painel.png),
+[tela inicial](media/fase4-menu.png). Fórmulas e fontes: [FISICA.md, seção 7](FISICA.md).
+
+- **Chuva e granizo**: partículas na GPU num volume de 72×48×72 m que anda com a câmera, carregadas
+  pelo vento da simulação (fora da caixa, por uma cópia reduzida do modelo) com a mesma equação dos
+  detritos leves. Gota a 6–9 m/s, granizo a 15–25 m/s, que quica. Riscos alongados na direção da
+  velocidade em relação à câmera. Mais densa em volta do tornado (30% de fundo, cheia em 6 raios do
+  núcleo) e cheia, quase horizontal, no furacão. O granizo cai em episódios. Quantidade por preset
+  (8, 16, 32 e 56 mil gotas). O chão molha: asfalto e terra escurecem e brilham (`rain_wet`).
+- **Relâmpago**: raio ramificado gerado em código (canal de 65 pontos e 4 a 8 ramos), da nuvem ao chão
+  (70%) ou entre nuvens, a 150–600 m, aceso ~0,15 s em 2 ou 3 pulsos. O clarão vem da direção do raio e
+  o trovão chega `d/340` s depois.
+- **Som**: 20 arquivos sintetizados por `tools/gen_audio.py` (5,2 MB, nenhum asset de terceiros).
+  Rugido do tornado em duas camadas posicionais (mais forte e mais grave com `vmax·intensidade` e com
+  a proximidade), vento e assobio pelo vento na câmera, chuva, granizo, madeira, pancada e vidro pelos
+  eventos do `DebrisManager` (12 vozes, no máximo 11 eventos por segundo), trovão. Limitador no Master,
+  tecla `M`, `--mute`.
+- **Painel de ajustes** (tecla `G`): 32 sliders com valor e unidade: modelo do vórtice (pico da classe,
+  raio, razão de giro, translação, subvórtices, duas células, base da nuvem), os `TUNABLES` do solver e
+  do raymarch, chuva, granizo, relâmpagos e volume. Botão de restaurar. A base da nuvem passou a ser um
+  parâmetro vivo nos três lugares que têm de concordar.
+- **Tela inicial**: tornado EF0–EF5 ou furacão de categoria 1–5 e o preset, com a cena rodando ao fundo.
+  Não aparece nas execuções automáticas.
+- **Cabos**: quatro fios por vão entre postes vizinhos (9 vãos), catenária com 2,5% de flecha, balanço
+  pelo vento local no shader. Arrebentam quando um dos postes cai: o fio fica pendurado no outro,
+  levado pelo vento, e some quando os dois caem.
+- **Poeira na base do funil**: fonte extra na camada de influxo onde o vento passa de 38 m/s
+  (`dust_base`, no painel).
+- **Testes**: 85 → 94 verificações. O `--profile` ganhou as linhas `SOM` e `ATMOSFERA`, o pior frame do
+  intervalo e o tempo de render do viewport.
+- **Custo** (preset `high`, EF3 sobre o vilarejo, RTX 4060 Laptop, 4 execuções de cada alternadas
+  base/novo/novo/base, intervalos de 4 s entre 16 e 28 s): 88,2 → 84,1 fps na média (−5%), 86,2 → 84,8
+  na mediana, pior intervalo 81,5 → 75,8 fps. Render do viewport 3,23 → 3,35 ms de GPU. Script de som:
+  0,03 ms por frame (pico 0,15). O que entrou no laço principal (chuva, cabos, som): 0,07 ms por frame.
+
+Ficou de fora, ou não ficou bom:
+
+- **Ninguém ouviu o som.** Ele foi escrito e validado só por número: pico, RMS e espectro de cada
+  arquivo (`gen_audio.py`) e da saída gravada do Master em EF3, EF5 e furacão (`--audio-dump` +
+  `check_audio_dump.py`: pico de −1,5 dBFS, nenhuma amostra no teto, RMS de −16 a −22 dBFS perto da
+  tempestade). Isso garante que não estoura e que cada camada está na faixa certa, não que soa bem. A
+  mixagem (pesos, tons, quanto de rugido contra quanto de vento) precisa de uma passada de ouvido.
+- Som sem reverberação nem abafamento (dentro de casa soa igual), sem efeito Doppler, sem sirene. Quatro
+  variações de madeira e três de pancada: num EF5 a repetição deve aparecer. Com o tornado em cima do
+  vilarejo 9 em cada 10 eventos são descartados pelo teto.
+- A chuva atravessa telhados, não espirra no chão e é desenhada antes do raymarch: a gota que está entre
+  a câmera e o funil é escurecida por ele. No furacão, de frente para o vento, os riscos convergem para
+  um ponto (correto, mas estranho). O chão molha por igual no mapa inteiro; paredes e telhados não molham.
+- O granizo não bate em nada além do chão e não causa dano.
+- O raio não procura o ponto mais alto, não causa dano e o clarão não projeta sombra. A imagem do funil
+  estoura para o branco no pico do clarão (o termo do clarão no raymarch é o mesmo de antes).
+- Os cabos não têm tração nem colisão: atravessam casas e árvores, não puxam o poste vizinho e a queda
+  é uma mistura de duas formas, não um fio simulado. Só postes a menos de 60 m são ligados (o trecho
+  de 120 m da rua norte-sul fica sem fio).
+- O painel não salva nem carrega ajustes, e mexer no pico troca o rótulo da classe no HUD. A tela inicial
+  não escolhe semente nem detalhe do vilarejo; trocar de preset recarrega a cena (~1 s).
+- A poeira da base é ajuste visual (sem medida por trás) e pode tampar a parte de baixo do funil num EF5.
+- Engasgos de ~140 ms (vários nos primeiros 6 s, um par perto dos 21 s) existem desde antes desta fase:
+  ficam para a fase 5, que agora tem o `pior frame` na linha `PERF` para medir.
 
 ### Fase 5: otimização e fechamento do MVP
 
@@ -141,10 +199,13 @@ Ficou de fora:
 - Modelos melhores de carro e de móveis (Blender ou TextureCraft): continuam caixas de cor lisa. As
   casas e as árvores ganharam materiais e malhas procedurais na fase 2; texturas PBR de arquivo
   (MaterialCraft) só se o procedural não bastar.
-- Chuva e granizo, relâmpago com raio visível, cabos entre os postes, grama 3D deitando com o vento.
-- Som: rugido do tornado por distância, madeira quebrando, sirene (SoundCraft). Não existe áudio ainda.
+- Grama 3D deitando com o vento; chuva que respeita telhado e espirra no chão; superfícies molhadas
+  além do chão.
+- Som: passada de ouvido na mixagem (ninguém ouviu ainda), sirene, reverberação e abafamento dentro de
+  casa, mais variações de madeira e de metal (SoundCraft para cortar e medir).
 - Sombra do funil acima da caixa da simulação (a de dentro da caixa já chega ao chão desde a fase 2).
-- Painel de ajustes ao vivo (`TUNABLES` já estão declarados em `WindSim` e `WindVolumeEffect`).
+- Painel de ajustes: salvar e carregar conjuntos de valores.
+- Cabos com tração (o fio puxa o poste vizinho) e raio que cai no ponto mais alto.
 
 ## Ciência a conferir
 

@@ -53,7 +53,12 @@ const CAR_COLORS: Array[Color] = [
 	Color(0.7, 0.1, 0.08), Color(0.12, 0.2, 0.5), Color(0.8, 0.8, 0.82), Color(0.1, 0.1, 0.11), Color(0.85, 0.7, 0.1), Color(0.2, 0.4, 0.25),
 ]
 
+## emitido no fim de `build` (os cabos dos postes são refeitos a partir de `poles`)
+signal built
+
 var manager: DebrisManager
+## postes na ordem de cada linha: {"piece": Piece, "pos": Vector3, "line": 0 rua x / 1 rua z}
+var poles: Array[Dictionary] = []
 var detail := 2
 var seed_value := 7
 
@@ -85,6 +90,7 @@ func build(p_manager: DebrisManager, p_detail: int, p_seed: int) -> void:
 	_fx.seed = p_seed * 15485863 + 29
 	_cube = Piece.unit_cube()
 	_footprints.clear()
+	poles.clear()
 	for key: String in counts:
 		counts[key] = 0
 
@@ -114,6 +120,7 @@ func build(p_manager: DebrisManager, p_detail: int, p_seed: int) -> void:
 
 	print("Vilarejo: %d casas, %d árvores (%d partem no tronco), %d trechos de cerca, %d carros, %d postes, %d objetos soltos · %d peças em %d estruturas (detalhe %d, semente %d)" % [
 		counts.casas, counts.arvores, counts.troncos, counts.cercas, counts.carros, counts.postes, counts.objetos, counts.pecas, manager.structures.size(), detail, seed_value])
+	built.emit()
 
 
 ## Refaz o vilarejo do zero (tecla R).
@@ -557,12 +564,14 @@ func _fence_line(from: Vector3, to: Vector3, color: Color) -> void:
 
 func _poles() -> void:
 	for x: float in [-105.0, -78.0, -52.0, -26.0, 26.0, 52.0, 78.0, 105.0]:
-		_pole(Vector3(x, 0.0, 6.2))
+		_pole(Vector3(x, 0.0, 6.2), 0)
 	for z: float in [-100.0, -60.0, 60.0, 100.0]:
-		_pole(Vector3(-6.2, 0.0, z))
+		_pole(Vector3(-6.2, 0.0, z), 1)
 
 
-func _pole(pos: Vector3) -> void:
+## `line`: 0 = poste da rua ao longo de x, 1 = da rua ao longo de z. Só muda o enfeite: a
+## cruzeta fica atravessada ao vão (os cabos de PowerLines saem dos isoladores).
+func _pole(pos: Vector3, line: int) -> void:
 	var h := 9.0
 	var body := RigidBody3D.new()
 	var mesh := MeshInstance3D.new()
@@ -575,10 +584,11 @@ func _pole(pos: Vector3) -> void:
 	mesh.material_override = _shader_mat(SH_WOOD, {"base_color": Color(0.3, 0.22, 0.15), "weather": 0.55})
 	body.add_child(mesh)
 	_seed_meshes(body)
-	_decor_mat(body, _at(0.0, h * 0.5 - 0.6, 0.0), Vector3(2.2, 0.12, 0.12), _shader_mat(SH_WOOD, {"base_color": Color(0.28, 0.2, 0.14), "weather": 0.55, "grain_long": true}))
+	var across := Basis(Vector3.UP, PI * 0.5) if line == 0 else Basis.IDENTITY
+	_decor_mat(body, Transform3D(across, Vector3(0.0, h * 0.5 - 0.6, 0.0)), Vector3(2.2, 0.12, 0.12), _shader_mat(SH_WOOD, {"base_color": Color(0.28, 0.2, 0.14), "weather": 0.55, "grain_long": true}))
 	# isoladores
 	for ix: float in [-0.95, -0.35, 0.35, 0.95]:
-		_decor(body, _at(ix, h * 0.5 - 0.47, 0.0), Vector3(0.07, 0.14, 0.07), Color(0.55, 0.6, 0.62), 0.3)
+		_decor(body, Transform3D(Basis.IDENTITY, across * Vector3(ix, h * 0.5 - 0.47, 0.0)), Vector3(0.07, 0.14, 0.07), Color(0.55, 0.6, 0.62), 0.3)
 	var shape := CollisionShape3D.new()
 	var box := BoxShape3D.new()
 	box.size = Vector3(0.28, h, 0.28)
@@ -599,6 +609,7 @@ func _pole(pos: Vector3) -> void:
 	s.add(piece)
 	s.ref_points.append(pos + Vector3(0.0, h * 0.75, 0.0))
 	manager.add_structure(s)
+	poles.append({"piece": piece, "pos": pos, "line": line})
 	counts.postes += 1
 
 

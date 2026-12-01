@@ -398,7 +398,36 @@ de uma execução para outra):
 O míssil sozinho responde por 1 a 6 pontos (peças soltas por impacto ÷ 770 peças; no EF2, sem o míssil, o
 dano medido foi 22%); o resto da diferença é o vidro abrindo a casa. EF1 não muda: o vento de referência das casas não chega ao limiar do vidro.
 
-## 7. O que ainda não é físico
+## 7. Atmosfera (fase 4)
+
+Nada desta seção entra no vento nem no dano: é o que se vê e se ouve em volta. Os números têm fonte
+ou estão marcados como estimativa.
+
+- **Chuva e granizo** (`shaders/particles/rain.gdshader`): a mesma equação dos detritos leves,
+  $\dot v = (u - v)/\tau - g$ com $\tau = w_t/g$, de modo que no ar parado a partícula cai à velocidade
+  terminal $w_t$: gota 6 a 9 m/s (gotas de 2 a 5 mm: 6,5 a 9,1 m/s em Gunn & Kinzer, 1949), granizo 15 a
+  25 m/s (pedras de ~4 a 6 cm; faixas do NSSL citadas de memória, a conferir). $u$ é o vento da simulação
+  dentro da caixa; fora dela, uma cópia reduzida do modelo (ambiente com perfil logarítmico + giro de
+  Vatistas + translação). Com o vento a 60 m/s a chuva anda quase na horizontal, como deve. O granizo
+  quica (restituição 0,3 a 0,55: estimativa). A quantidade de chuva no espaço (30% de fundo, cheia em
+  6 raios do núcleo; cheia no furacão) e os episódios de granizo são cenário.
+- **Chão molhado**: `rain_wet` sobe em ~9 s de chuva cheia e seca em ~3 min (estimativas); escurece o
+  asfalto e a terra e baixa a rugosidade.
+- **Raio**: geometria por deslocamento do ponto médio, 2 ou 3 pulsos em ~0,12 s (as descargas de
+  retorno reais vêm a cada 40 a 60 ms). **Trovão** atrasado de $d/340$ s.
+- **Cabos** (`shaders/spatial/cable.gdshader`): catenária $y = a\,[\cosh(L/2a) - \cosh(x/a)]$ com flecha
+  de 2,5% do vão (estimativa: redes de distribuição ficam entre 1 e 3%). O fio gira em torno da corda
+  até o arrasto equilibrar o peso: $\tan\theta = \tfrac12 \rho C_d d U^2 / (m g) = U^2/408$ para
+  $C_d = 1$, $d$ = 12 mm e $m$ = 0,3 kg/m (cabo de alumínio de baixa tensão: estimativa). A 20 m/s o fio
+  já está a 44°. O vão arrebenta quando um dos postes cai; não há tração nem ruptura calculada.
+- **Poeira na base do funil** (`dens_sources.comp`): fonte extra na camada de influxo onde o vento
+  horizontal passa de 38 m/s (cheia a 56 m/s). Limiares e taxa são ajuste visual: não há medida de
+  concentração de detritos por trás.
+- **Som**: o volume do rugido cai 6 dB a cada vez que a distância dobra (espalhamento esférico a partir
+  de dois raios do núcleo); o resto da mixagem (pesos, tons, U^1,5 do vento) é estimativa de ouvido que
+  ninguém ouviu: ver o aviso em [ROADMAP.md](ROADMAP.md).
+
+## 8. O que ainda não é físico
 
 - O vórtice é imposto; não há tempestade-mãe, flutuabilidade nem umidade resolvidas.
 - A turbulência é ruído sintético com espectro de Kolmogorov, não vem de uma cascata resolvida.
@@ -410,7 +439,8 @@ dano medido foi 22%); o resto da diferença é o vidro abrindo a casa. EF1 não 
 - A copa da árvore partida voa longe como a árvore desenraizada (a caixa aerodinâmica da árvore é a
   da fase 1: 12 kg/m², decola com ~15 m/s). Raramente fica caída ao lado do toco.
 - O vidro quebra por um limiar de vento por peça, sem distinguir barlavento de sotavento.
-- Chuva, granizo e a iluminação da tempestade são só cenário.
+- Onde chove e quando cai granizo é cenário (não há microfísica de nuvem); a chuva atravessa telhados;
+  o raio não escolhe o ponto mais alto nem causa dano.
 
 ## Referências principais
 
@@ -427,5 +457,6 @@ dano medido foi 22%); o resto da diferença é o vidro abrindo a casa. EF1 não 
 - FEMA P-361 e ICC 500: míssil de ensaio de abrigo (tábua 2×4 de 6,8 kg a 44,7 m/s).
 - Stam (1999), *Stable Fluids*; Fedkiw, Stam & Jensen (2001), *Visual Simulation of Smoke*.
 - Lewellen, Gong & Lewellen (2008), efeito da carga de detritos na dinâmica do tornado.
+- Gunn & Kinzer (1949), *The terminal velocity of fall for water droplets in stagnant air*, J. Meteor. 6.
 
 Lista completa, com URL e marcação do que foi conferido na fonte, em [pesquisa/](pesquisa/).

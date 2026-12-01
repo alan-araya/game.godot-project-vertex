@@ -141,3 +141,11 @@ func setup(root: Node3D, world_environment: WorldEnvironment) -> void:
 
 func set_flash(amount: float) -> void:
 	flash_light.light_energy = amount * 2.2
+
+
+## O clarão vem de onde o raio caiu: aponta a luz de `from` (um ponto do canal) para `to`.
+func aim_flash(from: Vector3, to: Vector3) -> void:
+	var dir := to - from
+	if dir.length_squared() < 1.0 or absf(dir.normalized().y) > 0.995:
+		return
+	flash_light.look_at_from_position(from, to, Vector3.UP)

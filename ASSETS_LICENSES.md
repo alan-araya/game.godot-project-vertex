@@ -10,6 +10,12 @@
 | Árvores (4 espécies, malha e balanço) | geradas em código (`scripts/world/tree_builder.gd`, `shaders/spatial/tree.gdshader`, `bark.gdshader`) | do projeto |
 | Materiais procedurais (ripas, telha, concreto, tijolo, madeira, janela, chão) e céu de tempestade | shaders do projeto (`shaders/spatial/*.gdshader`, `shaders/sky/storm_sky.gdshader`); usam só a textura de ruído gerada na partida | do projeto |
 | Imagens em `docs/media/` | capturas do próprio simulador | do projeto |
+| Áudio em `assets/audio/*.wav` (20 arquivos: rugido e ronco do tornado, vento, chuva, trovão, madeira, pancada, vidro, granizo) | sintetizado por `tools/gen_audio.py` (Python + NumPy: ruído moldado no domínio da frequência e senoides amortecidas, semente fixa); nenhuma gravação nem amostra de terceiros | do projeto |
+| Chuva, granizo, raio, cabos | gerados em código (`scripts/fx/rain_particles.gd`, `lightning_bolt.gd`, `scripts/world/power_lines.gd` e os shaders `rain`, `rain_draw`, `bolt`, `cable`) | do projeto |
+
+Para refazer o áudio: `python tools/gen_audio.py` (grava os `.wav` e imprime pico, RMS e espectro de
+cada um) e depois `godot --path . --headless --import`. Os `.wav.import` dos cinco laços trazem
+`edit/loop_mode=2` e `compress/mode=0`: não apague.
 
 Nenhum asset de terceiros (textura, modelo, áudio) foi incluído até aqui. Ao incluir um, registre
 nesta tabela a origem, a licença e a ferramenta usada.
