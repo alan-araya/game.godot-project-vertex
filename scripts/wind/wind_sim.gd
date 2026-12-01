@@ -4,7 +4,8 @@ extends RefCounted
 ##
 ##   vel   (grade cheia, RGBA16F)  xyz velocidade (m/s) · w déficit de pressão do modelo (kPa)
 ##   dens  (grade cheia, RGBA16F)  r condensado · g poeira · b pó de destroço · a extinção (1/m)
-##   prs   (R32F)                  pressão da projeção (ping-pong do Jacobi)
+##   prs   (R32F)                  pressão da projeção (uma textura, gravada no lugar pelo SOR;
+##                                 duas em ping-pong com o Jacobi de `--pressure=jacobi`)
 ##   rhs   (RG32F)                 r divergência · g máscara de sólido (a célula e os 6 vizinhos)
 ##   curl  (RGBA16F)               vorticidade
 ##   shadow (metade)               r luz do sol que chega · g oclusão do céu
@@ -12,7 +13,8 @@ extends RefCounted
 ##   obst  (2D, R32F)              altura dos obstáculos por coluna (ObstacleMap)
 ##
 ## velocidade: advecção -> forças (relaxamento para o modelo do vórtice, turbulência,
-##             arrasto) -> vorticidade -> confinamento -> divergência -> Jacobi -> projeção
+##             arrasto) -> vorticidade -> confinamento -> divergência -> pressão (SOR
+##             vermelho-preto, 8 varreduras) -> projeção
 ## densidade:  advecção -> fontes (condensação pelo déficit de pressão, poeira, destroços)
 ##
 ## Grade colocada (tudo no centro da célula). Todas as cadeias começam e terminam
@@ -61,6 +63,11 @@ var u: Dictionary = {
 	# ela: daqui o valor vai para dens_sources.comp (este bloco), para o raymarch
 	# (WindVolumeEffect lê esta mesma chave) e para TornadoModel.funnel_radius (o HUD passa).
 	"cloud_base": SimConfig.CLOUD_BASE,
+	# Sobre-relaxação da pressão (wind_sor.comp): 1 = Gauss-Seidel puro. Com poucas
+	# varreduras e a pressão do passo anterior como chute, o laço fica instável quando
+	# (omega - 1)^varreduras passa de ~0,35 (medido: docs/DESEMPENHO.md); 1,6 com 8
+	# varreduras dá 0,017.
+	"sor_omega": 1.6,
 }
 
 var vel: Array[RID] = []
@@ -82,6 +89,9 @@ var dens_passes: Array[GpuKit.Pass] = []
 var light_passes: Array[GpuKit.Pass] = []
 var probe_pass: GpuKit.Pass
 
+## com true, step_gpu põe uma marca de tempo de GPU em cada etapa da velocidade (--marks)
+var detail_marks := false
+var _stage_at: Dictionary = {}
 var _params: RID
 var _sun: RID
 var _diag_pass: GpuKit.Pass
@@ -102,7 +112,10 @@ func _init(p_kit: GpuKit, p_quality: Dictionary, p_model: TornadoModel) -> void:
 	noise_tex = NoiseField.create(kit)
 	vel = [_field(grid, "velA"), _field(grid, "velB")]
 	dens = [_field(grid, "densA"), _field(grid, "densB")]
-	prs = [_field(grid, "prsA", GpuKit.F_R32F), _field(grid, "prsB", GpuKit.F_R32F)]
+	# o Jacobi alterna entre duas texturas de pressão; o SOR grava no lugar e só usa uma
+	prs = [_field(grid, "prsA", GpuKit.F_R32F)]
+	if not _use_sor():
+		prs.append(_field(grid, "prsB", GpuKit.F_R32F))
 	rhs_tex = _field(grid, "rhs", GpuKit.F_RG32F)
 	curl_tex = _field(grid, "curl")
 	shadow_tex = _field(half, "shadow")
@@ -141,17 +154,35 @@ func _build_passes(half: Vector3i) -> void:
 
 	# ---- velocidade ------------------------------------------------------
 	vel_passes.append(kit.make_pass("wind_advect", [ubo.call(), T.call(vel[0]), GpuKit.img(vel[1])], g))
+	_stage("wind:forces")
 	vel_passes.append(kit.make_pass("wind_forces", [ubo.call(), N.call(vel[1]), noise.call(), obst.call(), GpuKit.img(vel[0])], g))
+	_stage("wind:confine")
 	vel_passes.append(kit.make_pass("wind_curl", [ubo.call(), N.call(vel[0]), GpuKit.img(curl_tex)], g))
 	vel_passes.append(kit.make_pass("wind_confine", [ubo.call(), N.call(curl_tex), N.call(vel[0]), GpuKit.img(vel[1])], g))
-	vel_passes.append(kit.make_pass("wind_divergence", [ubo.call(), N.call(vel[1]), N.call(prs[0]), obst.call(), GpuKit.img(prs[1]), GpuKit.img(rhs_tex)], g))
-	var odd := kit.make_pass("wind_jacobi", [ubo.call(), N.call(prs[1]), N.call(rhs_tex), GpuKit.img(prs[0])], g, {}, "jacobiOdd")
-	var even := kit.make_pass("wind_jacobi", [ubo.call(), N.call(prs[0]), N.call(rhs_tex), GpuKit.img(prs[1])], g, {}, "jacobiEven")
-	var iterations: int = quality.jacobi
-	for i in range(0, iterations, 2):
+	_stage("wind:divergence")
+	if _use_sor():
+		# pressão no lugar: a divergência amortece a pressão do passo anterior na própria
+		# textura e cada varredura são dois despachos de meia grade (vermelho, preto)
+		vel_passes.append(kit.make_pass("wind_divergence", [ubo.call(), N.call(vel[1]), obst.call(), GpuKit.img(prs[0]), GpuKit.img(rhs_tex)], g, {"IN_PLACE": 1}, "divergenceInPlace"))
+		_stage("wind:pressure")
+		var half_x := GpuKit.groups_3d(Vector3i((grid.x + 1) >> 1, grid.y, grid.z))
+		var red := kit.make_pass("wind_sor", [ubo.call(), GpuKit.img(prs[0]), N.call(rhs_tex)], half_x, {"PARITY": 0}, "sorRed")
+		var black := kit.make_pass("wind_sor", [ubo.call(), GpuKit.img(prs[0]), N.call(rhs_tex)], half_x, {"PARITY": 1}, "sorBlack")
+		var sweeps: int = quality.sor
+		for i in sweeps:
+			vel_passes.append(red)
+			vel_passes.append(black)
+	else:
+		vel_passes.append(kit.make_pass("wind_divergence", [ubo.call(), N.call(vel[1]), N.call(prs[0]), obst.call(), GpuKit.img(prs[1]), GpuKit.img(rhs_tex)], g))
+		_stage("wind:pressure")
+		var odd := kit.make_pass("wind_jacobi", [ubo.call(), N.call(prs[1]), N.call(rhs_tex), GpuKit.img(prs[0])], g, {}, "jacobiOdd")
+		var even := kit.make_pass("wind_jacobi", [ubo.call(), N.call(prs[0]), N.call(rhs_tex), GpuKit.img(prs[1])], g, {}, "jacobiEven")
+		var iterations: int = quality.jacobi
+		for i in range(0, iterations, 2):
+			vel_passes.append(odd)
+			vel_passes.append(even)
 		vel_passes.append(odd)
-		vel_passes.append(even)
-	vel_passes.append(odd)
+	_stage("wind:project")
 	vel_passes.append(kit.make_pass("wind_project", [ubo.call(), N.call(prs[0]), N.call(rhs_tex), N.call(vel[1]), GpuKit.img(vel[0])], g))
 
 	# ---- densidade ---------------------------------------------------------
@@ -161,6 +192,17 @@ func _build_passes(half: Vector3i) -> void:
 	# ---- luz e sonda ---------------------------------------------------------
 	light_passes.append(kit.make_pass("light_shadow", [ubo.call(), T.call(dens[0]), GpuKit.img(shadow_tex), GpuKit.ubo(_sun)], GpuKit.groups_3d(half)))
 	probe_pass = kit.make_pass("wind_probe", [T.call(vel[0]), GpuKit.img(probe_tex)], GpuKit.groups_3d(SimConfig.PROBE_SIZE))
+
+
+## A pressão é resolvida por SOR vermelho-preto (padrão) ou pelo Jacobi antigo
+## (`--pressure=jacobi`, que fica para comparar).
+func _use_sor() -> bool:
+	return str(quality.get("pressure", "sor")) == "sor"
+
+
+## Marca de tempo de GPU antes do próximo passe da velocidade (só com `detail_marks`).
+func _stage(mark: String) -> void:
+	_stage_at[vel_passes.size()] = mark
 
 
 ## Espelho do bloco SimParams de inc/wind_common.glslinc (std140, só vec4).
@@ -181,7 +223,7 @@ func _pack_params() -> PackedByteArray:
 		m.sub_phase, m.sub_orbit, m.sub_strength, u.gust,
 		u.cond_rate, u.dust_rate, u.dust_wind, u.dust_fall,
 		u.cond_fade, u.dust_fade, u.smoke_fade, float(_puffs.size()),
-		u.dust_base, 0.0, 0.0, 0.0,
+		u.dust_base, u.sor_omega, 0.0, 0.0,
 	])
 	for i in MAX_PUFFS:
 		var p := _puffs[i] if i < _puffs.size() else Vector4.ZERO
@@ -227,9 +269,20 @@ func step_gpu(job: Dictionary) -> void:
 		kit.rd.texture_update(obst_tex, 0, obst)
 	kit.update_buffer(_params, job.params)
 	kit.rd.capture_timestamp("wind:velocity")
-	kit.run_all(vel_passes)
+	if detail_marks:
+		for i in vel_passes.size():
+			if _stage_at.has(i):
+				kit.rd.capture_timestamp(_stage_at[i])
+			kit.run(vel_passes[i])
+	else:
+		kit.run_all(vel_passes)
 	kit.rd.capture_timestamp("wind:density")
-	kit.run_all(dens_passes)
+	if detail_marks:
+		kit.run(dens_passes[0])
+		kit.rd.capture_timestamp("wind:dens_sources")
+		kit.run(dens_passes[1])
+	else:
+		kit.run_all(dens_passes)
 	kit.rd.capture_timestamp("wind:sim_end")
 
 

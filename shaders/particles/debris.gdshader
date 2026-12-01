@@ -26,6 +26,8 @@ uniform vec3 storm_center = vec3(0.0);
 uniform float spawn_radius = 100.0;
 uniform float lift_wind = 14.0;
 uniform float whole_box = 0.0;
+// fração das partículas que podem nascer (governador de qualidade)
+uniform float active_fraction = 1.0;
 
 // eventos (até 8 por frame)
 uniform int event_count = 0;
@@ -91,7 +93,7 @@ void process() {
 					COLOR.rgb = event_color[e].rgb * (0.7 + 0.5 * rnd(INDEX, 6u));
 				}
 			}
-		} else if (rnd(INDEX, 11u) < dt * 1.5) {
+		} else if (stable(INDEX, 21u) < active_fraction && rnd(INDEX, 11u) < dt * 1.5) {
 			// tenta nascer num ponto do chão; só nasce se o vento ali levanta poeira
 			vec3 at;
 			if (whole_box > 0.5) {

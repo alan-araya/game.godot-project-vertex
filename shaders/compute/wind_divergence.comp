@@ -4,11 +4,19 @@
 //   prs: pressão inicial do Jacobi (a do passo anterior é um bom chute)
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
+//
+// Com IN_PLACE (SOR vermelho-preto) a pressão é uma textura só, amortecida no lugar.
 layout(set = 0, binding = 1) uniform sampler3D vel_tex;    // vel[1]
+#ifdef IN_PLACE
+layout(set = 0, binding = 2) uniform sampler2D obst_tex;
+layout(set = 0, binding = 3, r32f) uniform image3D prs_dst;   // prs[0]: lê a do passo anterior e grava
+layout(set = 0, binding = 4, rg32f) uniform writeonly image3D rhs_dst;
+#else
 layout(set = 0, binding = 2) uniform sampler3D prs_tex;    // prs[0] (passo anterior)
 layout(set = 0, binding = 3) uniform sampler2D obst_tex;
 layout(set = 0, binding = 4, r32f) uniform writeonly image3D prs_dst;   // prs[1]
 layout(set = 0, binding = 5, rg32f) uniform writeonly image3D rhs_dst;
+#endif
 
 #define USE_OBST
 #include "inc/wind_common.glslinc"
@@ -41,5 +49,9 @@ void main() {
 	float div = (flux[1] - flux[0] + flux[3] - floor_v + flux[5] - flux[4]) / (2.0 * h);
 
 	imageStore(rhs_dst, c, vec4(div, float(mask), 0.0, 0.0));
+#ifdef IN_PLACE
+	imageStore(prs_dst, c, vec4(imageLoad(prs_dst, c).x * 0.96, 0.0, 0.0, 0.0));
+#else
 	imageStore(prs_dst, c, vec4(LOAD(prs_tex, c).x * 0.96, 0.0, 0.0, 0.0));
+#endif
 }

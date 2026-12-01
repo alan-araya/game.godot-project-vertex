@@ -14,8 +14,8 @@ const ACCENT := Hud.ACCENT
 const QUALITY_NOTES := {
 	"low": "grade 96×48×96 · placa integrada",
 	"medium": "grade 128×64×128 · GPU de entrada",
-	"high": "grade 192×96×192 · RTX 4060 ou melhor",
-	"ultra": "grade 224×112×224 · GPU de ponta",
+	"high": "grade 192×96×192 · RTX 3060 ou melhor",
+	"ultra": "grade 224×112×224 · RTX 4080 ou melhor",
 }
 
 var kind := "ef"

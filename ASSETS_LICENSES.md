@@ -12,6 +12,8 @@
 | Imagens em `docs/media/` | capturas do próprio simulador | do projeto |
 | Áudio em `assets/audio/*.wav` (20 arquivos: rugido e ronco do tornado, vento, chuva, trovão, madeira, pancada, vidro, granizo) | sintetizado por `tools/gen_audio.py` (Python + NumPy: ruído moldado no domínio da frequência e senoides amortecidas, semente fixa); nenhuma gravação nem amostra de terceiros | do projeto |
 | Chuva, granizo, raio, cabos | gerados em código (`scripts/fx/rain_particles.gd`, `lightning_bolt.gd`, `scripts/world/power_lines.gd` e os shaders `rain`, `rain_draw`, `bolt`, `cable`) | do projeto |
+| Carro (malha de sedã), enfeites de móveis, lixeiras e fardos | gerados em código (`scripts/world/car_builder.gd`, `Village._furnish`); desenhados com `paint.gdshader` e `wood.gdshader` | do projeto |
+| Kernel de pressão `wind_sor.comp` (SOR vermelho-preto, fase 5) e qualidade automática (`scripts/core/auto_quality.gd`) | escritos para o projeto | do projeto |
 
 Para refazer o áudio: `python tools/gen_audio.py` (grava os `.wav` e imprime pico, RMS e espectro de
 cada um) e depois `godot --path . --headless --import`. Os `.wav.import` dos cinco laços trazem

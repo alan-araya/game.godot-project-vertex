@@ -11,6 +11,7 @@ var _storm: Label
 var _wind: Label
 var _damage: Label
 var _perf: Label
+var _notice: Label
 var _mono: Font
 var _clock := 0.0
 
@@ -49,9 +50,16 @@ func setup(quality: Dictionary, grid: Vector3i, gpu_name: String) -> void:
 	_perf = _label("", 12, INK, _mono)
 	_perf.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	right.add_child(_perf)
-	var info := _label("%s · grade %d×%d×%d\n%s" % [quality.name, grid.x, grid.y, grid.z, gpu_name], 11, DIM, _mono)
+	var auto: bool = quality.get("auto", false)
+	var info := _label("%s%s · grade %d×%d×%d\n%s" % [quality.name, " (escolhido pela GPU)" if auto else "", grid.x, grid.y, grid.z, gpu_name], 11, DIM, _mono)
 	info.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	right.add_child(info)
+	# aviso do governador de qualidade (vazio enquanto a qualidade está completa)
+	_notice = _label("", 11, ACCENT, _mono)
+	_notice.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_notice.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_notice.custom_minimum_size = Vector2(302, 0)
+	right.add_child(_notice)
 
 	var help := _label(
 		"0-5 classe EF / categoria · T tornado · U furacão · setas dirigem o tornado · P parar/andar\n"
@@ -60,6 +68,10 @@ func setup(quality: Dictionary, grid: Vector3i, gpu_name: String) -> void:
 	help.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
 	help.position = Vector2(28, -74)
 	add_child(help)
+
+
+func set_notice(text: String) -> void:
+	_notice.text = text
 
 
 func _label(text: String, size: int, color: Color, font: Font = null) -> Label:

@@ -114,7 +114,7 @@ Grade colocada (tudo no centro da célula), células cúbicas, caixa de 256×128
 | `wind_forces` | Relaxamento para o alvo, rajadas, turbulência, arrasto do chão e dos obstáculos |
 | `wind_curl` + `wind_confine` | Confinamento de vorticidade (Fedkiw, Stam & Jensen 2001) |
 | `wind_divergence` | Divergência e máscara de sólido (obstáculos vêm de um mapa de alturas) |
-| `wind_jacobi` × N | Equação de Poisson da pressão (20 a 30 iterações) |
+| `wind_sor` × 16 | Equação de Poisson da pressão: 8 varreduras de SOR vermelho-preto (fase 5; antes, 20 a 30 iterações de Jacobi) |
 | `wind_project` | Subtrai o gradiente de pressão |
 | `dens_advect` + `dens_sources` | Condensado, poeira e pó de destroço |
 | `light_shadow`, `wind_probe` | Sombra do sol no volume; cópia reduzida para a CPU |
@@ -126,21 +126,38 @@ $$\frac{d\vec{v}}{dt} = \frac{\vec{v}_{alvo} - \vec{v}}{\tau} \qquad \frac{1}{\t
 Perto do eixo $\tau \approx 0{,}5$ s e o vórtice é imposto; a mais de ~6 núcleos $\tau \approx 2$ s e o
 solver tem tempo de criar esteiras atrás das casas e redemoinhos próprios.
 
-**Autoteste** (`--selftest`, tornado EF3 parado, preset `medium`, medido em 01/12/2026 na RTX 4060 Laptop):
+**Pressão** (fase 5). A equação de Poisson $\nabla^2 p = \nabla\cdot\vec v$ é resolvida por Gauss-Seidel
+vermelho-preto com sobre-relaxação (SOR), gravando no lugar:
 
-| Verificação | GPU | Modelo | Resultado |
+$$p_i \leftarrow p_i + \omega\left(\frac{\sum_{viz} p_j - h^2\,(\nabla\cdot\vec v)_i}{6 - n_{parede}} - p_i\right) \qquad \omega = 1{,}6$$
+
+As células de uma cor só leem as da outra, então cada meia varredura é um despacho sem corrida entre
+threads, sobre metade da grade. Faces abertas da caixa: $p = 0$; chão e obstáculos: parede (o vizinho
+sai da soma). O chute inicial é a pressão do passo anterior × 0,96. Oito varreduras convergem mais que as
+30 iterações de Jacobi de antes e custam um quarto (medidas em [DESEMPENHO.md](DESEMPENHO.md)).
+
+Com poucas varreduras o laço "pressão de um passo vira o chute do seguinte" tem um limite de
+estabilidade, achado por medição: explode quando $(\omega - 1)^{n}$ passa de ~0,35 (2 varreduras com
+$\omega = 1{,}7$, ou 6 com 1,85) e é estável abaixo disso. Com $\omega = 1{,}6$ e 8 varreduras o fator é
+0,017.
+
+**Autoteste** (`--selftest`, tornado EF3 parado, medido em 01/12/2026 na RTX 4060 Laptop; entre
+parênteses, o Jacobi de antes):
+
+| Verificação | `medium` | `high` | Critério |
 |---|---|---|---|
-| Vento tangencial a 40 m, em 0,5 / 1 / 1,5 / 2 / 3 R | erro médio 6,2% | limite 15% | ok |
-| Corrente ascendente a 0,8 R e 60 m | 7,1 m/s | 10,3 m/s | ok (positiva) |
-| Influxo radial a 1,5 R e 6 m | −7,1 m/s | negativo | ok |
-| Divergência RMS depois da projeção | 0,040 1/s | < 5% de $V_{max}/R$ (2,2%) | ok |
-| Vento máximo na grade | 56,6 m/s | 0,7 a 1,6 × $V_{max}$ | ok |
+| Vento tangencial a 40 m, em 0,5 / 1 / 1,5 / 2 / 3 R: erro médio | 5,5% (6,4%) | 5,8% (6,9%) | < 15% |
+| Corrente ascendente a 0,8 R e 60 m (modelo: 10,3 m/s) | 6,8 m/s (7,1) | 7,3 m/s (7,6) | positiva |
+| Influxo radial a 1,5 R e 6 m | −7,5 m/s (−7,0) | −10,4 m/s (−9,6) | negativo |
+| Divergência RMS depois da projeção | 0,039 1/s (0,041) | 0,044 1/s (0,047) | < 5% de $V_{max}/R$ (deu 2,1% e 2,4%) |
+| Vento máximo na grade | 58,0 m/s (57,4) | 57,5 m/s (56,7) | 0,7 a 1,6 × $V_{max}$ |
 
-O maior erro do perfil (12%) é em 0,5 R: a sonda de 4 m e a difusão numérica arredondam o núcleo.
+O maior erro do perfil é em 0,5 R: a sonda de 4 m e a difusão numérica arredondam o núcleo.
 
-**Limitação conhecida**: a projeção em grade colocada com Jacobi tira só ~45% da divergência a cada
-passo. O que sobra é pequeno (2% da taxa de deformação do vórtice) porque o campo alvo já é quase sem
-divergência, mas uma grade escalonada (MAC) faria melhor. Está no roadmap.
+**Limitação conhecida**: a projeção em grade colocada tira só ~31% da divergência a cada passo (sobram
+68 a 69%, tanto com o SOR quanto com o Jacobi, e também com 40 varreduras: o limite é do estêncil, não
+do número de iterações). O que sobra é pequeno (2% da taxa de deformação do vórtice) porque o campo
+alvo já é quase sem divergência, mas uma grade escalonada (MAC) faria melhor. Está no roadmap.
 
 ## 3. O funil visível
 
@@ -248,6 +265,25 @@ Números que saem daí e batem com o que é medido (`_test_aero`):
 O **número de Tachikawa**, $K = \rho_{ar}U^2A / (2mg)$, é a razão entre força aerodinâmica e peso: perto
 de 1 o objeto começa a se mover, e $U(K{=}1) = 4{,}04\sqrt{m/A}$.
 
+**Árvore solta** (fase 5). A árvore desenraizada e a copa da que partiu não são uma placa: a copa é
+porosa e se perfila com o vento. Ao se soltar, a peça troca os coeficientes pelos do HWIND
+(`Aero.free_tree_cn`):
+
+$$C_d\,A = 0{,}29 \times 0{,}4 \times \pi r_{copa}^2$$
+
+com $C_d = 0{,}29$ sobre a área da copa e o fator de perfilamento 0,4 acima de 20 m/s (Peltola et al.
+1999; o 0,4 é de memória, a pesquisa anota "até ~20%"). A sustentação de objeto no chão e o Magnus
+ficam desligados (corpo poroso) e o giro é amortecido (os galhos cravam no chão: estimativa). Para a
+árvore típica do vilarejo (10 m, copa de 3 m de raio, 2,3 t) o $C_d A$ cai de 19,2 para 3,3 m²:
+
+| Vento | Arrasto / peso | Resultado |
+|---|---|---|
+| 66,5 m/s (pico de um EF3) | 38% (antes: 222%) | não vence o atrito de 0,7: fica onde caiu |
+| 97 m/s (pico de um EF5) | 81% | é arrastada pelo chão, não levada pelo ar |
+
+A queda terminal fica em 108 m/s (nenhuma corrente ascendente a sustenta). Medido no vilarejo, a copa da
+árvore partida para a 20–40 m do toco; antes voava mais de 140 m.
+
 ### 5.2 Partículas
 
 Terra, folhas, lascas e telhas seguem a equação do detrito compacto, linearizada no tempo de resposta:
@@ -333,7 +369,8 @@ desenraizamento, com ±20% de faixa nos dois: algo como 1 árvore em 7 parte ant
 
 A árvore que parte deixa o **toco** (corpo estático, de 12 a 20% da altura) e o corpo solto passa a ser
 a copa com o resto do tronco; a massa do toco sai da massa do corpo. Antes disso, **galhos** saem como
-partículas: folhas e raminhos a partir de 26,8 m/s, lascas de casca a partir de 33,1 m/s.
+partículas: folhas e raminhos a partir de 26,8 m/s, lascas de casca a partir de 33,1 m/s. A copa solta
+usa a aerodinâmica de árvore da seção 5.1 e para a poucas dezenas de metros do toco.
 
 O $d$ do critério é um diâmetro à altura do peito estimado pela esbeltez (12 a 25 cm), **não** o raio do
 tronco desenhado, que é mais grosso (o desenho exagera o tronco para ele aparecer de longe).
@@ -436,8 +473,10 @@ ou estão marcados como estimativa.
 - A quebra é pré-definida (cortes retos em tábuas), não uma fratura calculada; o pedaço não quebra de
   novo, não bate nos outros detritos e some quando o teto de pedaços enche.
 - O míssil de vento solta o painel inteiro: não há furo na parede nem dano em árvore, poste ou carro.
-- A copa da árvore partida voa longe como a árvore desenraizada (a caixa aerodinâmica da árvore é a
-  da fase 1: 12 kg/m², decola com ~15 m/s). Raramente fica caída ao lado do toco.
+- A árvore solta é uma caixa com o arrasto de copa do HWIND e giro amortecido: para a 20–40 m de onde
+  caiu, mas não deita os galhos no chão nem se enrosca em casas e cercas como uma copa de verdade.
+- Os enfeites da peça que quebra são repartidos entre as tábuas em fatias retas; o vidro não vira caco
+  solto (só partícula) e a cobertura da entrada vai inteira para uma tábua.
 - O vidro quebra por um limiar de vento por peça, sem distinguir barlavento de sotavento.
 - Onde chove e quando cai granizo é cenário (não há microfísica de nuvem); a chuva atravessa telhados;
   o raio não escolhe o ponto mais alto nem causa dano.

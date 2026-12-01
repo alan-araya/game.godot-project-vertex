@@ -1,6 +1,7 @@
 # Roadmap
 
-Estado em 01/12/2026: primeira versão jogável. O que já existe está em [FISICA.md](FISICA.md).
+Estado em 01/12/2026: **MVP fechado** (fase 5). O que já existe está em [FISICA.md](FISICA.md); as
+medições de desempenho, em [DESEMPENHO.md](DESEMPENHO.md).
 
 ## Feito
 
@@ -10,14 +11,16 @@ Estado em 01/12/2026: primeira versão jogável. O que já existe está em [FISI
   carros, móveis e objetos soltos.
 - Aerodinâmica de corpo rígido (placa, autorrotação, Magnus, decolagem) e partículas no mesmo vento.
 - Modo furacão (vento reto), presets EF0–EF5 autocalibrados, tornado dirigível.
-- 94 verificações sem GPU + autoteste da GPU.
+- 107 verificações sem GPU + autoteste da GPU.
 - Destruição fina (fase 3): peça solta que quebra, árvore que parte no tronco, míssil de vento, vidro.
 - Atmosfera, som e controle (fase 4): chuva e granizo no vento, raio e trovão, cabos entre os postes,
   som sintetizado, painel de ajustes ao vivo e tela inicial.
+- Otimização e fechamento (fase 5): pressão por SOR vermelho-preto, preset escolhido pela GPU, governador
+  de qualidade, executável para Windows, árvore solta com aerodinâmica própria, carro com forma de carro.
 
 ## Fases até o MVP
 
-A fase 1 é o que está em "Feito" (que já soma as fases 2, 3 e 4). O MVP é a fase 5 fechada: um executável que alguém abre, escolhe a
+A fase 1 é o que está em "Feito" (que já soma as fases 2 a 5). O MVP é a fase 5 fechada: um executável que alguém abre, escolhe a
 tempestade e vê um tornado crível destruir um vilarejo crível, a 60 fps na RTX 4060, com som.
 
 Cada fase termina com: testes sem GPU e `--selftest` passando, medição de desempenho no preset `high`,
@@ -162,11 +165,62 @@ Ficou de fora, ou não ficou bom:
 - Engasgos de ~140 ms (vários nos primeiros 6 s, um par perto dos 21 s) existem desde antes desta fase:
   ficam para a fase 5, que agora tem o `pior frame` na linha `PERF` para medir.
 
-### Fase 5: otimização e fechamento do MVP
+### Fase 5: otimização e fechamento do MVP · feita em 01/12/2026
 
-- Medir e cortar: custo do solver, do raymarch, das sombras e da física; teto de 16,6 ms no `high`.
-- Escolha automática do preset pela GPU; qualidade degradando sem travar.
-- Exportação para Windows, README com imagens novas, lista do que ficou de fora.
+Imagens: [EF3](media/mvp-ef3.png), [EF5](media/mvp-ef5.png), [furacão](media/mvp-furacao.png),
+[rua](media/mvp-rua.png), [carro](media/fase5-carro.png), [clarão do raio](media/fase5-raio.png).
+Medições, o que foi tentado e o que foi revertido: [DESEMPENHO.md](DESEMPENHO.md).
+
+- **Meta do MVP atingida** no preset `high`, RTX 4060 Laptop, 1600×900: no pior intervalo de 4 s,
+  136 fps com o EF3 e 121 fps com o EF5 sobre o vilarejo (antes: 83 e 74), simulação a 60 passos/s, nenhum
+  frame acima de 50 ms depois da partida (o maior: 32 ms).
+- **Solver**: a pressão passou de 30 iterações de Jacobi para 8 varreduras de SOR vermelho-preto no
+  lugar ($\omega$ = 1,6). O passo de velocidade caiu de 8,0 para 3,4 ms de GPU (a pressão, de 6,0 para
+  1,4 ms), com erro de perfil menor no autoteste (5,8% contra 6,9% no `high`) e a mesma divergência
+  residual. O Jacobi ficou como `--pressure=jacobi`.
+- **Engasgos**: os de "~140 ms" das fases anteriores eram travadas de ~500 ms do `present` na tela
+  principal deste notebook (painel de 240 Hz); o `delta` do Godot, cortado em 133 ms, escondia o tamanho.
+  Acontecem num projeto vazio e somem na outra tela (`--screen 0`). Medido lá, o EF3 e o EF5 do `high`
+  não têm frame acima de 32 ms: não foi preciso pré-aquecer materiais nem criar pool de corpos. (Em 17
+  execuções de todos os presets sobraram quatro frames de 40 a 58 ms, sem causa identificada.)
+- **Preset automático**: sem `--q`, o nome da GPU dá o palpite e 12 passos do solver, medidos na partida
+  (~0,2 s), confirmam. Em execução, um governador baixa em 4 degraus o que não muda a física (raymarch,
+  partículas, sombras, oclusão de ambiente) se o fps mediano ficar abaixo de 50 por 3 s, e avisa no HUD.
+- **Pendências fechadas**: a árvore solta ganhou o arrasto de copa do HWIND e perdeu a sustentação de
+  placa (a copa partida para a 20–40 m do toco; voava mais de 140 m); o clarão do relâmpago vem da
+  direção do raio e não estoura mais o funil; janela, porta e guarnições são repartidas entre as tábuas
+  quando o painel quebra; o carro tem carroceria, cabine com vidros, rodas e faróis; móveis, lixeiras e
+  fardos ganharam enfeites.
+- **Exportação**: `build/ProjectVortex.exe` (105 MB) + `ProjectVortex.pck` (4,1 MB), testado fora do editor.
+- **Testes**: 94 → 107 verificações.
+
+Ficou de fora, ou não ficou bom:
+
+- **Física no EF5**: o tick ainda custa de 5 a 8 ms (2,5 ms do script do `DebrisManager`, a 11,5 µs por
+  peça atualizada; o resto é a sincronização dos corpos com a cena e o Jolt). Medido, não cortado: os
+  ganhos possíveis sem mudar o resultado eram de décimos de ms. Sem limite de fps o percentil 99 do
+  frame fica em 18–21 ms (com o fps limitado a 60, dá 60,0 em todos os intervalos).
+- **Densidade**: os dois passes (1,8 ms) viraram o maior custo do passo depois da pressão. Fundir os dois
+  num só exige alternar as texturas que o raymarch lê; não foi feito.
+- **Multigrid, projeção só perto do vórtice, grade MAC**: não tentados. O SOR já deixou a pressão em
+  1,4 ms; a divergência residual (68%) é limite da grade colocada e só a MAC resolve.
+- **Preset automático e governador** foram testados numa GPU só (esta). A tabela de palpites por nome
+  é estimativa, o Godot não informa a memória de vídeo e o governador só desce: não volta a subir.
+- **Travadas do `present`** no painel de 240 Hz deste notebook: causa não encontrada (é do sistema ou do
+  driver, não do projeto); contornadas com `--screen`.
+- A árvore solta continua uma caixa (não deita os galhos); o carro não perde vidro nem roda; os
+  enfeites são cortados em fatias retas; o som continua sem ter sido ouvido por ninguém.
+
+## Depois do MVP
+
+O que vem a seguir, por ordem do que mais se nota:
+
+1. **Ouvir e mixar o som** (uma tarde com fones): pesos, tons, reverberação, sirene.
+2. **Grade MAC** no solver (projeção exata) e **caixa que anda com o tornado** (vilarejo maior).
+3. **Destruição mais fina** (lista abaixo): alvenaria, furo de míssil, tensão propagada.
+4. **Física mais barata**: forças dos detritos em GDExtension ou em compute (enviar posições, ler forças).
+5. **Furacão de verdade** (perfil de Holland com olho) e a câmara de Ward como modo laboratório.
+6. Validar o preset automático em outras GPUs (integrada, AMD, Intel) e exportar para Linux.
 
 ## Depois do MVP: destruição mais fina (o "engine de destruição")
 
@@ -176,7 +230,8 @@ Ficou de fora, ou não ficou bom:
    NVIDIA Blast distribui a carga pelo caminho até o chão: paredes de baixo sentiriam o telhado puxando.
 3. **Quebra mais fina**: segundo nível para as tábuas, enfeites repartidos entre os pedaços, furo de
    míssil na parede em vez de soltar o painel, dano de impacto em árvore, poste e carro.
-4. **Árvore solta com aerodinâmica própria** (copa porosa que deita no chão em vez de rolar 100 m).
+4. **Árvore solta com forma de árvore**: a fase 5 deu a ela o arrasto de copa porosa (não voa mais
+   100 m), mas o corpo ainda é uma caixa: falta a copa que deita e se enrosca.
 5. **Recalibrar os `v_fail` pela escala EF com o vidro no modelo** (hoje o vidro soma por cima).
 
 ## Vento
@@ -196,9 +251,10 @@ Ficou de fora, ou não ficou bom:
 
 ## Imagem e som
 
-- Modelos melhores de carro e de móveis (Blender ou TextureCraft): continuam caixas de cor lisa. As
-  casas e as árvores ganharam materiais e malhas procedurais na fase 2; texturas PBR de arquivo
-  (MaterialCraft) só se o procedural não bastar.
+- Modelos melhores de carro e de móveis (Blender ou TextureCraft): o carro ganhou uma malha simples
+  gerada em código na fase 5 e os móveis, enfeites; ainda são formas mínimas. As casas e as árvores
+  ganharam materiais e malhas procedurais na fase 2; texturas PBR de arquivo (MaterialCraft) só se o
+  procedural não bastar.
 - Grama 3D deitando com o vento; chuva que respeita telhado e espirra no chão; superfícies molhadas
   além do chão.
 - Som: passada de ouvido na mixagem (ninguém ouviu ainda), sirene, reverberação e abafamento dentro de

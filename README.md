@@ -2,44 +2,105 @@
 
 Simulador de tornado e furacão em tempo real, em Godot 4.8. Um campo de vento 3D roda na GPU
 (compute shaders) sobre um vilarejo procedural em que tudo é destrutível: as casas se desfazem em
-painéis, árvores são arrancadas, cercas, postes e carros saem voando no mesmo campo de vento que
-desenha o funil.
+painéis e os painéis em tábuas, árvores são arrancadas ou partem no tronco, cercas, postes e carros
+saem voando no mesmo campo de vento que desenha o funil.
 
-![Tornado EF3 atravessando o vilarejo](docs/media/ef3-rua.png)
+![Tornado EF3 atravessando o vilarejo](docs/media/mvp-ef3.png)
 
 Inspirado no [Project Dracarys](https://github.com/alan-araya/game.godot-fire-simulation) (simulação de
 fogo), do qual herda a base de compute do Godot (`GpuKit`), o ruído 3D e a estrutura do raymarch.
+
+**Estado: MVP fechado em 01/12/2026** (fase 5). Roda a mais de 100 fps no preset `high` numa RTX 4060
+Laptop, com a simulação a 60 passos por segundo. O que ficou de fora está [no fim desta página](#o-que-ficou-de-fora-do-mvp).
 
 ## O que tem de real
 
 - **Vórtice de Vatistas** com pressão do equilíbrio ciclostrófico em forma fechada, influxo e corrente
   ascendente que fecham a continuidade, camada limite com o vento máximo a ~4 m do chão, subvórtices
   de sucção e translação.
-- **Solver euleriano na GPU** (advecção, confinamento de vorticidade, projeção de pressão, obstáculos),
-  relaxado para o modelo analítico: o tornado é imposto, as esteiras e a turbulência são simuladas.
+- **Solver euleriano na GPU** (advecção, confinamento de vorticidade, projeção de pressão por SOR
+  vermelho-preto, obstáculos), relaxado para o modelo analítico: o tornado é imposto, as esteiras e a
+  turbulência são simuladas.
 - **O funil é física**: condensa onde a queda de pressão iguala a pressão hidrostática até a base da
   nuvem. Tornado fraco não tem funil até o chão; o forte vira cunha.
 - **Dano calibrado pela Escala Fujita Melhorada**: cada peça da casa falha no vento do seu Grau de Dano
   (telhado ~53 m/s, paredes ~60 m/s), com carga de vento no estilo ASCE 7 e falha progressiva em grafo
-  de suporte.
+  de suporte. O vidro estilhaça antes e abre a casa; detrito rápido enfraquece a parede em que bate.
 - **Detritos com aerodinâmica de placa**: força normal por face, autorrotação, Magnus e decolagem do
   chão. Um carro de 1500 kg desliza com ~49 m/s e só decola com ~88 m/s, como nos ensaios publicados.
+  A peça solta que bate forte vira tábuas; a árvore solta tem o arrasto de copa porosa do HWIND.
 - **Atmosfera**: chuva e granizo carregados pelo mesmo campo de vento (gota a 6–9 m/s, pedra a
   15–25 m/s), chão que molha, relâmpago com raio ramificado e trovão atrasado pela distância, cabos
   em catenária que balançam e arrebentam, e som sintetizado em código (rugido, vento, chuva, madeira).
-- **Testado**: 94 verificações da física sem GPU e um autoteste que compara o solver da GPU com o
-  modelo analítico (erro médio do perfil tangencial: 6%).
+- **Testado**: 107 verificações da física sem GPU e um autoteste que compara o solver da GPU com o
+  modelo analítico (erro médio do perfil tangencial: 5,5%).
 
 Fórmulas, fontes e resultados dos testes: [docs/FISICA.md](docs/FISICA.md).
-Levantamento bruto da pesquisa: [docs/pesquisa/](docs/pesquisa/). O que falta: [docs/ROADMAP.md](docs/ROADMAP.md).
+Levantamento bruto da pesquisa: [docs/pesquisa/](docs/pesquisa/). Medições de desempenho:
+[docs/DESEMPENHO.md](docs/DESEMPENHO.md). O que vem depois: [docs/ROADMAP.md](docs/ROADMAP.md).
 
-![Cunha de um EF5](docs/media/ef5-cunha.png)
+![Cunha de um EF5](docs/media/mvp-ef5.png)
 
-![Raio ao lado do funil](docs/media/fase4-raio.png)
+![O tornado chegando pela rua](docs/media/mvp-rua.png)
 
-![Chuva levada pelo vento e cabos entre os postes](docs/media/fase4-chuva.png)
+| | |
+|---|---|
+| ![Painéis virando tábuas](docs/media/fase3-quebra.png) | ![Árvore partida no tronco](docs/media/fase3-arvore-partida.png) |
+| ![Chuva levada pelo vento e cabos entre os postes](docs/media/fase4-chuva.png) | ![Raio ao lado do funil](docs/media/fase5-raio.png) |
+| ![A rua antes da tempestade](docs/media/fase2-rua-calma.png) | ![Furacão de categoria 5](docs/media/mvp-furacao.png) |
 
 ## Rodar
+
+### O executável (Windows)
+
+`build/ProjectVortex.exe` e `build/ProjectVortex.pck` (os dois na mesma pasta; a pasta `build/` não é
+versionada). Precisa de uma GPU com Vulkan. Dois cliques abrem a **tela inicial**; os argumentos da
+tabela abaixo valem depois de `--`:
+
+```powershell
+.\build\ProjectVortex.exe -- --ef=5 --cam=cinema
+.\build\ProjectVortex.console.exe -- --ef=3 --profile=4 --quit-after=30   # com a saída no terminal
+```
+
+Para gerar o executável é preciso o Godot 4.8 com os modelos de exportação instalados
+(`%APPDATA%\Godot\export_templates\4.8.beta3`) e um preset de exportação. O `export_presets.cfg` não é
+versionado (o Godot pode gravar caminhos e chaves nele). Para recriá-lo, salve este texto como
+`export_presets.cfg` na raiz do projeto (ou crie um preset "Windows Desktop" no editor, em Projeto →
+Exportar, com os mesmos filtros):
+
+```ini
+[preset.0]
+
+name="Windows Desktop"
+platform="Windows Desktop"
+runnable=true
+export_filter="all_resources"
+include_filter="*.comp, *.glslinc"
+exclude_filter="logs/*, shots/*, build/*, docs/*, tools/*, .claude/*"
+export_path="build/ProjectVortex.exe"
+
+[preset.0.options]
+
+debug/export_console_wrapper=2
+binary_format/embed_pck=false
+application/modify_resources=false
+```
+
+- `include_filter`: os kernels de compute (`.comp`, `.glslinc`) são lidos como texto pelo `GpuKit` e,
+  sem isto, não entram no pacote;
+- `exclude_filter`: em `logs/` há `.wav` de depuração importados, que iriam junto;
+- `export_console_wrapper=2`: gera também o `ProjectVortex.console.exe`, que mostra a saída no terminal;
+- `modify_resources=false`: dispensa o `rcedit` (o executável fica com o ícone padrão).
+
+Depois:
+
+```powershell
+& "D:\Godot Global\Godot_v4.8-beta3\Godot_v4.8-beta3_win64_console.exe" --headless --path . --export-release "Windows Desktop" build/ProjectVortex.exe
+```
+
+Tamanho: executável de 105 MB (o Godot inteiro) e pacote de 4,1 MB.
+
+### Pelo Godot
 
 Precisa do Godot 4.8 (testado no 4.8-beta3), renderizador Forward+ (Vulkan) e uma GPU dedicada.
 
@@ -63,7 +124,7 @@ Com opções (depois de `--`):
 |---|---|
 | `--ef=0..5` | classe do tornado (padrão 3) |
 | `--hurricane=0..5` | modo furacão: vento reto com rajadas, categoria Saffir-Simpson |
-| `--q=low\|medium\|high\|ultra` | resolução da grade (padrão `high`, 192×96×192) |
+| `--q=low\|medium\|high\|ultra` | preset de qualidade. **Sem isto o preset é escolhido pela GPU** (veja abaixo) |
 | `--detail=1\|2` | casas em paredes inteiras (1) ou em painéis de ~2,7 m (2, padrão) |
 | `--still --at=x,z` | tornado parado num ponto |
 | `--cam=wide\|street\|chase\|top\|cinema\|close` | câmera inicial |
@@ -75,6 +136,22 @@ Com opções (depois de `--`):
 | `--rain=X`, `--hail=X` | quantidade de chuva (0 desliga, 1 padrão) e granizo fixo (0 a 1; sem isso, cai em episódios) |
 | `--no-rain`, `--no-cables` | desliga a chuva e o granizo, ou os cabos dos postes |
 | `--lightning-at=S[,graus,m]` | força um raio aos S segundos (rumo e distância opcionais) |
+| `--governor=0\|1` | desliga ou liga o governador de qualidade |
+
+### Qualidade automática
+
+Sem `--q`, o programa escolhe o preset na partida: o nome da GPU dá um palpite e 12 passos do solver,
+medidos em ~0,2 s, confirmam ou corrigem (o passo tem de caber em 7,5 ms). Em execução, um
+**governador** acompanha o fps mediano de 3 s; se ele fica abaixo de 50, baixa um degrau do que não muda
+a física e avisa no canto do HUD:
+
+1. raymarch a 80% da resolução e dos passos;
+2. metade das partículas de poeira e de chuva desenhadas;
+3. sombras do sol até 200 m, atlas de 2048;
+4. raymarch a 60%, um quarto das partículas, sombras até 140 m, sem oclusão de ambiente.
+
+A grade do solver nunca muda no meio da execução. Com `--q=...` na linha de comando, ou escolhendo
+outro preset na tela inicial, nada disso age.
 
 ### Controles
 
@@ -107,36 +184,75 @@ Com opções (depois de `--`):
 
 O primeiro confere o modelo do vórtice, as cargas de vento, a falha progressiva, as regras de quebra e
 as contas da atmosfera (sem GPU). O segundo roda o solver com um tornado parado e compara com o modelo
-analítico.
+analítico; rode também com `--q=high`.
 
 ## Desempenho
 
-Medido em 01/12/2026 numa RTX 4060 Laptop (8 GB), janela 1600×900, tornado EF3 sobre o vilarejo
-(13 casas, 770 peças):
+Medido em 01/12/2026 numa RTX 4060 Laptop (8 GB), janela 1600×900, sobre o vilarejo padrão (13 casas,
+770 peças), dos 10 aos 34 s de cada execução. "fps" é a mediana dos intervalos de 4 s; "pior" é o
+intervalo mais lento.
 
-| Preset | Grade | Células | fps | GPU por passo: velocidade + densidade |
-|---|---|---|---|---|
-| `low` | 96×48×96 | 0,4 M | ~360 | 0,6 ms (só velocidade) |
-| `medium` | 128×64×128 | 1,0 M | ~300 | não medido |
-| `high` | 192×96×192 | 3,5 M | 76–108 | 8,1 + 1,4 ms |
-| `ultra` | 224×112×224 | 5,6 M | ~48 | 11,0 + 1,7 ms |
+| Preset | Grade | Células | EF3 (fps / pior) | EF5 (fps / pior) | Furacão 5 (fps / pior) | GPU por passo: velocidade + densidade |
+|---|---|---|---|---|---|---|
+| `low` | 96×48×96 | 0,4 M | 292 / 263 | 266 / 238 | 277 / 258 | 0,4 + <0,3 ms |
+| `medium` | 128×64×128 | 1,0 M | 259 / 243 | 224 / 209 | 253 / 228 | 0,9 + 0,6 ms |
+| `high` | 192×96×192 | 3,5 M | 152 / 136 | 135 / 121 | 135 / 121 | 3,4 + 1,9 ms |
+| `ultra` | 224×112×224 | 5,6 M | 86 / 67 | 68 / 60 | 82 / 70 | 7,7 + 1,6 a 2,6 ms |
 
-O raymarch custa de 1,1 a 2,1 ms e a física dos corpos rígidos (Jolt) de 2 a 6 ms. A linha do `high`
-é a da fase 4 (com chuva, cabos e som); as outras são da fase 1. Chuva, granizo, cabos e som juntos
-custaram 5% de fps no `high`; o script de som leva 0,03 ms por frame.
+No `high` os números do EF3 e do EF5 são a mediana de 3 execuções; os outros, uma execução cada. A
+simulação fica sempre entre 59 e 60 passos/s. Com o fps limitado a 60 (`--max-fps 60`), todos os
+intervalos dão 60,0 fps no EF3 e no EF5.
+
+O raymarch custa de 1,5 a 2,3 ms, a cena (com as 4 cascatas de sombra) ~1,1 ms e o tick de física de
+3 a 8 ms de CPU no pico do EF5. Antes da fase 5 o `high` rodava a 99 fps no EF3 e a 76 no EF5: a troca das
+30 iterações de Jacobi da pressão por 8 varreduras de SOR vermelho-preto tirou 4,6 ms de GPU de cada
+passo. Método, tabela de antes e depois e tudo o que foi tentado: [docs/DESEMPENHO.md](docs/DESEMPENHO.md).
+
+Se a janela travar meio segundo de vez em quando, sobretudo logo depois de abrir, experimente outra
+tela (`--screen 0` antes do `--`): no notebook de desenvolvimento isso acontece no painel de 240 Hz com
+qualquer projeto do Godot, até vazio, e não nos monitores externos.
+
+## O que ficou de fora do MVP
+
+Dito sem enfeite. O detalhe de cada item está no [roadmap](docs/ROADMAP.md) e na seção 8 de
+[FISICA.md](docs/FISICA.md).
+
+- **Ninguém ouviu o som.** Foi sintetizado e conferido por número (pico, RMS, espectro), não por ouvido.
+  A mixagem precisa de uma passada com fones; não há reverberação, Doppler nem sirene.
+- **O tornado é imposto**, não nasce de uma tempestade: o solver relaxa para um modelo analítico. O
+  furacão é vento reto com rajadas, sem olho nem parede do olho.
+- **A caixa do vento é fixa** (256 × 128 × 256 m) e a grade é colocada: a projeção deixa ~68% da
+  divergência de cada passo (pequena em valor absoluto, mas uma grade MAC faria melhor).
+- **Os detritos não freiam o vento** e os pedaços de peça quebrada não batem uns nos outros; os mais
+  antigos são reciclados quando o teto enche (some entulho do chão num EF5).
+- **A quebra é pré-definida** (tábuas retas). Alvenaria não fratura, o detrito não fura a parede (solta
+  o painel inteiro ou só enfraquece), árvore, poste e carro não sofrem dano de impacto.
+- **A árvore solta é uma caixa** com arrasto de copa: para a 20–40 m de onde caiu, mas não deita os
+  galhos nem se enrosca nas casas.
+- **Carro, móveis e lixeiras são formas mínimas** geradas em código: o carro não perde roda nem vidro.
+- **A chuva atravessa telhados**, o granizo não causa dano, o raio não procura o ponto mais alto e os
+  cabos não têm tração.
+- **O painel de ajustes não salva** e a tela inicial não escolhe semente.
+- **Qualidade automática testada numa GPU só.** A tabela de palpites por nome é estimativa, o Godot não
+  informa a memória de vídeo e o governador só desce, não volta a subir.
+- **Só Windows**, executável sem assinatura e com o ícone padrão.
+- **Física do EF5**: o tick custa de 5 a 8 ms (o script de forças em GDScript é o maior pedaço); sem
+  limite de fps, 1% dos frames passa de 16,6 ms (percentil 99 de 18 a 21 ms).
 
 ## Estrutura
 
 ```
+scripts/core/     base de compute (GpuKit), presets, qualidade automática
 scripts/wind/     modelo do vórtice, solver, sonda GPU→CPU, raymarch
-scripts/world/    peças, estruturas, cargas de vento, detritos, vilarejo
+scripts/world/    peças, estruturas, cargas de vento, detritos, quebra, vilarejo, árvores, carro
 scripts/fx/       partículas na GPU (detritos, chuva, granizo) e o raio
 scripts/audio/    mixagem do som
 scripts/ui/       HUD, painel de ajustes, tela inicial
 shaders/compute/  solver e raymarch (GLSL)
+shaders/spatial/  materiais procedurais da cena
 assets/audio/     sons gerados por tools/gen_audio.py (nenhum asset de terceiros)
 tools/            testes, gerador de áudio e utilitários
-docs/             física, pesquisa, roadmap
+docs/             física, desempenho, pesquisa, roadmap
 ```
 
 O guia para trabalhar no código (arquitetura e armadilhas) está em [CLAUDE.md](CLAUDE.md).

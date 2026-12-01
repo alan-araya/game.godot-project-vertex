@@ -38,6 +38,8 @@ uniform vec3 volume_half = vec3(36.0, 24.0, 36.0);
 uniform float exposure = 0.035;
 
 // intensidade (0..1): fundo + reforço em volta da tempestade
+// fração das gotas desenhadas (governador de qualidade): não muda quanto chove
+uniform float draw_fraction = 1.0;
 uniform float amount_base = 0.0;
 uniform float amount_storm = 0.0;
 uniform float storm_radius = 150.0;
@@ -154,7 +156,7 @@ void process() {
 
 	// ---- desenho: um risco na direção da velocidade em relação à câmera ----
 	float want = local_amount(pos);
-	float show = step(stable(INDEX, 3u), want);
+	float show = step(stable(INDEX, 3u), want * draw_fraction);
 	vec3 relv = vel - cam_vel;
 	float speed = length(relv);
 	vec3 dir = relv / max(speed, 0.01);

@@ -28,6 +28,8 @@ var sun_color := Color(1.0, 0.86, 0.68)
 var sky_color := Color(0.42, 0.47, 0.5)
 var fog_color := Color(0.5, 0.52, 0.5)
 var flash := 0.0
+## direção da cena para o raio (unitária): o clarão acende o volume desse lado
+var flash_dir := Vector3(0.0, 1.0, 0.0)
 var post_time := 0.0
 var cam_near := 0.1
 var cam_far := 3000.0
@@ -55,6 +57,8 @@ var _copy: GpuKit.Pass
 var _composite: Array[GpuKit.Pass] = []
 var _frame := 0
 var _disposed := false
+## pedido de troca de resolução (set_detail): a thread de render refaz os alvos no próximo frame
+var _resize_pending := false
 
 
 func _init() -> void:
@@ -68,9 +72,16 @@ func setup(p_sim: WindSim, quality: Dictionary) -> void:
 	render_scale = quality.scale
 	max_width = quality.max_width
 	var zero := PackedFloat32Array()
-	zero.resize(16 * 4)
+	zero.resize(17 * 4)
 	zero.fill(0.0)
 	_params = kit.uniform_buffer(zero.to_byte_array())
+
+
+## Troca a escala e os passos do raymarch em execução (governador de qualidade).
+func set_detail(scale: float, march_steps: int) -> void:
+	render_scale = scale
+	steps = march_steps
+	_resize_pending = true
 
 
 ## Thread principal, uma vez por frame.
@@ -106,6 +117,9 @@ func _render_callback(_effect_callback_type: int, render_data: RenderData) -> vo
 	var depth := buffers.get_depth_layer(0)
 	if not color.is_valid() or not depth.is_valid():
 		return
+	if _resize_pending:
+		_resize_pending = false
+		_rebuild(Vector2i.ZERO, color, depth)
 	if full != _full_size or color != _color or depth != _depth:
 		_rebuild(full, color, depth)
 	if not kit.ok:
@@ -136,6 +150,16 @@ func _rebuild(full: Vector2i, color: RID, depth: RID) -> void:
 	_composite.clear()
 	if full != _full_size:
 		kit.release(_raw)
+		if full == Vector2i.ZERO:
+			# só solta os alvos (troca de escala): a chamada seguinte os refaz no tamanho novo
+			kit.release(_scene_copy)
+			for rid in _history:
+				kit.release(rid)
+			_raw = RID()
+			_scene_copy = RID()
+			_history.clear()
+			_full_size = full
+			return
 		kit.release(_scene_copy)
 		for rid in _history:
 			kit.release(rid)
@@ -197,5 +221,6 @@ func _pack_params(scene_data: RenderSceneData, full: Vector2i) -> PackedByteArra
 		fog_color.r, fog_color.g, fog_color.b, SimConfig.RENDER_RADIUS,
 		m[9], m[10], m[11], m[12],
 		look.vignette, look.grain, flash, m[13],
+		flash_dir.x, flash_dir.y, flash_dir.z, 0.0,
 	])
 	return f.to_byte_array()

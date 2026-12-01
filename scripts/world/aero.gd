@@ -23,6 +23,26 @@ const C_INT_BREACHED := 0.55
 const K_VENT := 0.2
 
 
+## Árvore solta (a desenraizada, ou a copa da que partiu no tronco). Arrasto de copa do
+## HWIND / ForestGALES (docs/pesquisa/02, seção 5, e pesquisa/03, tabela de formas):
+## C_d = 0,29 sobre a área da copa, e a copa se perfila com o vento: acima de 20 m/s a
+## área exposta cai para 40% da de repouso (fator de perfilamento do HWIND, Peltola et al.
+## 1999: de memória, não reconferido; a pesquisa/02 anota "até ~20%"). A copa é porosa:
+## não sustenta a diferença de pressão que levanta uma placa do chão.
+const TREE_CD := 0.29
+const TREE_STREAMLINE := 0.4
+
+
+## Coeficiente de força normal da caixa aerodinâmica da árvore solta (meias-dimensões
+## `half` = 0,8·r_copa × h/2 × 0,8·r_copa, como em Village._tree): o valor que faz o
+## arrasto de lado da caixa valer C_d × perfilamento × área da copa (pi·r²). Na fase 1 a
+## árvore solta era a caixa cheia com C_n = 0,4: seis vezes mais arrasto, e a sustentação
+## de placa sobre toda a área em planta (decolava deitada com menos de 45 m/s).
+static func free_tree_cn(half: Vector3) -> float:
+	var crown_r := half.x / 0.8
+	return TREE_CD * TREE_STREAMLINE * PI * crown_r * crown_r / (4.0 * half.x * half.y)
+
+
 static func q(speed: float) -> float:
 	return 0.5 * RHO * speed * speed
 

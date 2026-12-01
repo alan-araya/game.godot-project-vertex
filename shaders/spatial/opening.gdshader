@@ -13,6 +13,10 @@ uniform vec3 leaf_color : source_color = vec3(0.3, 0.2, 0.14);
 uniform bool door = false;
 // 1 = vidro estilhaçado: sobra o vão escuro, com cacos presos à moldura
 instance uniform float glass_broken = 0.0;
+// Fatia de uma janela ou porta cuja peça quebrou em tábuas (Fracture.split_decor): meias-
+// dimensões do enfeite inteiro (m). Com `piece_offset` (a posição da fatia dentro dele) o
+// desenho continua de uma fatia para a outra. Zero = enfeite inteiro.
+instance uniform vec3 piece_whole = vec3(0.0);
 
 // distância (com sinal) até a borda de um retângulo centrado: negativa por dentro
 float box_sd(vec2 p, vec2 half_size) {
@@ -33,6 +37,10 @@ void fragment() {
 	if (n.z > 0.5) {
 		vec2 q = v_local.xy;
 		vec2 hs = v_half.xy;
+		if (piece_whole.x > 0.0) {
+			q += piece_offset.xy;
+			hs = piece_whole.xy;
+		}
 		float grime = noise_c(vec3(q * 0.4, piece_seed), 2.5);
 		albedo = trim_color * (0.86 + 0.2 * grime);
 		if (door) {

@@ -20,6 +20,12 @@ func setup(quality: Dictionary) -> void:
 	BurstParticles.configure(self)
 
 
+## Fração das partículas que podem nascer (governador de qualidade): as outras ficam paradas
+## fora de cena.
+func set_fraction(fraction: float) -> void:
+	_material.set_shader_parameter("active_fraction", clampf(fraction, 0.0, 1.0))
+
+
 func update(sim_dt: float, model: TornadoModel) -> void:
 	_seed = (_seed + 7919) % 1000003
 	_material.set_shader_parameter("sim_dt", sim_dt)

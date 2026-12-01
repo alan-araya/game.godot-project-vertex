@@ -37,6 +37,8 @@ func _run() -> void:
 	_test_missile()
 	print("== atmosfera (fase 4): chuva, raio, cabos, som ==")
 	_test_atmosphere()
+	print("== qualidade automática (fase 5) ==")
+	_test_auto_quality()
 	print("")
 	print("TESTES: %d verificações, %d falhas -> %s" % [_checks, _failures, "PASSOU" if _failures == 0 else "FALHOU"])
 	quit(0 if _failures == 0 else 1)
@@ -354,6 +356,37 @@ func _test_fracture() -> void:
 	_check(boards.size() >= 3 and _near(board_total, plate_mass, 1.0e-3) and final_level, "uma placa do galpão ainda quebra em %d tábuas, e a tábua não quebra mais (último nível)" % boards.size())
 	_check(Fracture.levels(Piece.Kind.CAR) == 0 and Fracture.levels(Piece.Kind.CHIMNEY) == 0 and Fracture.levels(Piece.Kind.TREE) == 0, "carro, chaminé e árvore não quebram por este caminho")
 
+	# enfeites (fase 5): a janela da parede que quebra é cortada nas mesmas linhas das tábuas
+	var glazed := _piece(Piece.Kind.WALL, Vector3(2.7, 2.8, 0.2), 340.0, Transform3D(Basis.IDENTITY, Vector3(60.0, 5.0, 0.0)))
+	glazed.breaks_left = 1
+	var window := MeshInstance3D.new()
+	window.mesh = Piece.unit_cube()
+	window.transform = Transform3D(Basis.from_scale(Vector3(1.4, 1.42, 0.07)), Vector3(0.2, 0.15, 0.125))
+	glazed.body.add_child(window)
+	var canopy := MeshInstance3D.new()
+	canopy.mesh = Piece.unit_cube()
+	canopy.transform = Transform3D(Basis(Vector3.RIGHT, 0.2).scaled_local(Vector3(2.2, 0.08, 1.3)), Vector3(0.0, 1.1, 0.7))
+	glazed.body.add_child(canopy)
+	var planks := Fracture.shatter(glazed, rng)
+	var slices := 0
+	var slice_width := 0.0
+	var tilted := 0
+	var fits := true
+	for plank in planks:
+		for child in plank.body.get_children():
+			var decor := child as MeshInstance3D
+			if decor == null or decor == plank.skin:
+				continue
+			if absf(decor.transform.basis.y.z) > 0.01:
+				tilted += 1
+				continue
+			slices += 1
+			slice_width += decor.transform.basis.x.x
+			fits = fits and absf(decor.transform.origin.x) + decor.transform.basis.x.x * 0.5 <= plank.half.x + 1.0e-4
+	_check(slices >= 2 and _near(slice_width, 1.4, 1.0e-4) and fits,
+		"a janela da parede que quebra é repartida entre as tábuas: %d fatias que somam %.2f m, cada uma dentro da sua tábua" % [slices, slice_width])
+	_check(tilted == 1, "o enfeite inclinado (cobertura da entrada) vai inteiro para a tábua mais próxima")
+
 
 func _test_tree() -> void:
 	# exemplo da pesquisa/02: d = 0,30 m, MOR = 40 MPa, f_nó = 0,85 -> 90 kN·m
@@ -423,6 +456,41 @@ func _test_tree() -> void:
 	_check(_near(bottom, cut, 1.0e-4) and _near(stump_box.size.y, cut, 1.0e-4), "a colisão do tronco é dividida no corte (%.1f m do chão)" % cut)
 	_check(Fracture.BRANCH_LARGE_WIND < Village.V_TREE * 0.9 and Fracture.BRANCH_SMALL_WIND < Fracture.BRANCH_LARGE_WIND,
 		"galhos saem antes de a árvore cair: pequenos a %.1f, grandes a %.1f, árvore a ~%.0f m/s" % [Fracture.BRANCH_SMALL_WIND, Fracture.BRANCH_LARGE_WIND, Village.V_TREE])
+
+	# árvore solta (fase 5): arrasto de copa porosa e perfilada do HWIND, sem sustentação
+	# de placa. Árvore típica do vilarejo: 10 m de altura, copa de 3 m de raio.
+	var th := 10.0
+	var tr := 3.0
+	var t_half := Vector3(tr * 0.8, th * 0.5, tr * 0.8)
+	var t_trunk := 0.16 + th * 0.018
+	var t_mass := 420.0 * t_trunk * t_trunk * PI * th + 30.0 * tr * tr * tr
+	var side := 4.0 * t_half.x * t_half.y
+	var cda := Aero.free_tree_cn(t_half) * side
+	_check(_near(cda, Aero.TREE_CD * Aero.TREE_STREAMLINE * PI * tr * tr, 1.0e-3),
+		"árvore solta: Cd·A de lado = 0,29 × 0,4 × área da copa = %.1f m² (a caixa da fase 1 dava %.1f m²)" % [cda, 0.4 * side])
+	var weight := t_mass * SimConfig.GRAVITY
+	var pull_ef3 := Aero.q(66.5) * cda / weight
+	var pull_ef5 := Aero.q(97.0) * cda / weight
+	_check(pull_ef3 < 0.7 and Aero.q(66.5) * 0.4 * side / weight > 1.5,
+		"árvore de %.0f kg no pico de um EF3 (66,5 m/s): arrasto de %.0f%% do peso, não vence o atrito de 0,7 e fica onde caiu (antes: %.0f%%, voava)" % [
+			t_mass, pull_ef3 * 100.0, Aero.q(66.5) * 0.4 * side / weight * 100.0])
+	_check(pull_ef5 > 0.7 and pull_ef5 < 1.5, "no pico de um EF5 (97 m/s) o arrasto passa do atrito (%.0f%% do peso): a árvore é arrastada, não levada pelo ar" % (pull_ef5 * 100.0))
+	var fall := Aero.terminal_speed(t_mass, side, Aero.free_tree_cn(t_half))
+	_check(fall > 70.0, "a corrente ascendente não sustenta a árvore solta: queda terminal de %.0f m/s" % fall)
+	# na hora de se soltar o gerenciador troca os coeficientes da peça
+	var loose_body := RigidBody3D.new()
+	_world.add_child(loose_body)
+	loose_body.global_position = Vector3(120.0, th * 0.4, 0.0)
+	var loose_tree := Piece.wrap(loose_body, t_half, t_mass, Piece.Kind.TREE)
+	loose_tree.cn = 0.4
+	loose_tree.tree = {"snap": false}
+	var keeper := DebrisManager.new()
+	keeper.probe = FakeProbe.new()
+	keeper.model = TornadoModel.new()
+	keeper._on_released(loose_tree)
+	_check(_near(loose_tree.cn, Aero.free_tree_cn(t_half), 1.0e-6) and loose_tree.lift_k == 0.0 and Piece.new().lift_k == 1.0,
+		"ao se soltar, a árvore troca a caixa-placa pela copa porosa (C_n %.3f, sem sustentação no chão nem Magnus); as outras peças não mudam" % loose_tree.cn)
+	keeper.queue_free()
 
 
 ## Casa mínima: uma parede com janela presa ao chão e uma água de telhado em cima.
@@ -497,6 +565,49 @@ func _test_missile() -> void:
 	var third := _glass_house(180.0, Village.V_GLASS)
 	gone = third.hit(third.pieces[0], Fracture.missile_damage(Fracture.MISSILE_MASS, Fracture.MISSILE_SPEED, third.pieces[0].strength))
 	_check(gone.size() == 2 and third.done, "impacto com a energia do ensaio: a parede se solta na hora e leva o telhado que ela apoiava")
+
+
+# ---- qualidade automática (fase 5) ------------------------------------------------------
+
+func _test_auto_quality() -> void:
+	var discrete := RenderingDevice.DEVICE_TYPE_DISCRETE_GPU
+	var integrated := RenderingDevice.DEVICE_TYPE_INTEGRATED_GPU
+	_check(AutoQuality.guess("NVIDIA GeForce RTX 4060 Laptop GPU", discrete) == "high"
+		and AutoQuality.guess("NVIDIA GeForce RTX 4090", discrete) == "ultra"
+		and AutoQuality.guess("NVIDIA GeForce GTX 1650", discrete) == "medium"
+		and AutoQuality.guess("AMD Radeon RX 7800 XT", discrete) == "high",
+		"palpite do preset pelo nome: RTX 4060 -> high, RTX 4090 -> ultra, GTX 1650 -> medium, RX 7800 XT -> high")
+	_check(AutoQuality.guess("Intel(R) UHD Graphics 630", integrated) == "low"
+		and AutoQuality.guess("AMD Radeon(TM) Graphics", integrated) == "low"
+		and AutoQuality.guess("llvmpipe (LLVM 15.0.7, 256 bits)", RenderingDevice.DEVICE_TYPE_CPU) == "low"
+		and AutoQuality.guess("GPU desconhecida", discrete) == "medium",
+		"placa integrada e renderizador em CPU -> low; dedicada desconhecida -> medium")
+	# governador: 12 s a 100 fps não mexem em nada; a 40 fps ele desce um degrau por vez
+	var steady := AutoQuality.new()
+	steady.enabled = true
+	var changed := false
+	for i in 1200:
+		changed = steady.update(0.01, true) or changed
+	_check(not changed and steady.level == 0 and steady.notice == "", "governador: a 100 fps a qualidade fica completa")
+	var slow := AutoQuality.new()
+	slow.enabled = true
+	var first_drop := -1.0
+	var drops := 0
+	var clock := 0.0
+	for i in 2400:
+		clock += 0.025
+		if slow.update(0.025, true):
+			drops += 1
+			if first_drop < 0.0:
+				first_drop = clock
+	_check(first_drop >= AutoQuality.WARMUP and first_drop < AutoQuality.WARMUP + AutoQuality.WINDOW + 1.0 and drops == AutoQuality.LEVELS.size() - 1,
+		"governador: a 40 fps desce o primeiro degrau aos %.1f s e para no último (%d degraus em 60 s), com aviso para o HUD" % [first_drop, drops])
+	var last: Dictionary = AutoQuality.LEVELS[AutoQuality.LEVELS.size() - 1]
+	_check(slow.notice.contains("degrau 4") and float(last.scale) < 1.0 and not last.has("grid"), "nenhum degrau mexe na grade do solver")
+	var off := AutoQuality.new()
+	for i in 800:
+		changed = off.update(0.025, true) or changed
+	_check(not changed and off.level == 0, "governador desligado (com --q) não age")
 
 
 # ---- atmosfera (fase 4) ---------------------------------------------------------------

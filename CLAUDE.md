@@ -25,12 +25,18 @@ de `scripts/main.gd`).
 - **Depois de criar ou renomear um `class_name`**: `godot --path . --headless --import` (refaz o cache de classes).
 - **Rodar**: `godot --path .` · abre a tela inicial (escolha da tempestade e do preset). Com qualquer um
   de `--ef`, `--hurricane`, `--shot`, `--selftest`, `--profile`, `--quit-after` a tela não aparece e roda
-  o tornado EF3 no preset `high`, como antes. `--menu` e `--no-menu` forçam.
-- **Testes sem GPU** (modelo do vórtice, cargas de vento, falha progressiva, regras de quebra, atmosfera; 94 verificações):
+  o tornado EF3. `--menu` e `--no-menu` forçam.
+- **Preset**: sem `--q` ele é escolhido pela GPU (`AutoQuality.choose`: palpite pelo nome + 12 passos do
+  solver medidos na partida, ~0,2 s) e o governador de qualidade fica ligado. **Para medir ou comparar,
+  passe sempre `--q=high`** (ou outro): isso desliga os dois. `--governor=0|1` força o governador e
+  `--governor-test=40` o faz descer os 4 degraus como se o fps fosse 40.
+- **Testes sem GPU** (modelo do vórtice, cargas de vento, falha progressiva, regras de quebra, atmosfera; 107 verificações):
   `godot --headless --path . --script tools/run_tests.gd` · sai com código 0 se passou.
   Não há como rodar um teste só: comente as chamadas em `_run()`.
 - **Autoteste da GPU** (solver contra o modelo analítico, tornado parado, sem vilarejo):
   `godot --path . -- --q=medium --selftest` · imprime `SELFTEST PASSOU/FALHOU`, código de saída 0/1.
+  Rode também com `--q=high`. Referência (SOR, 01/12/2026): erro de perfil 5,5% no `medium` e 5,8% no
+  `high`; divergência depois da projeção 0,039 e 0,044 1/s.
 - **Screenshot**: `-- --ef=3 --shot=<png absoluto> --shot-after=20 --quit-after-shot`
   Série numa execução: `--shot=<base.png> --shot-times=14,20,26 --quit-after-shot` grava `<base>_<t>.png`.
   O tornado nasce em x = -230 e leva ~14 s para chegar às primeiras casas.
@@ -38,9 +44,21 @@ de `scripts/main.gd`).
   de GPU entre as marcas `wind:*` e a linha `WORLD` (peças soltas, no ar, dano, vento). `--diag` soma a
   divergência antes/depois da projeção (leitura síncrona: trava o frame, só para medir).
   `--debug-debris` imprime a peça com a maior força/peso. Mande para arquivo e leia o arquivo.
-  A linha `PERF` traz `physics` (o último frame) e `physics méd/pico` (o intervalo); a `WORLD` traz
-  quebras, pedaços vivos, impactos de míssil, vidros, árvores partidas e o custo do script do
-  `DebrisManager` por tick.
+  A linha `PERF` traz `physics` e `physics méd/pico` (o monitor do Godot, que é o **maior** tick do
+  último segundo, não a média), `pior frame`, `fps int` (o fps do intervalo inteiro), `p99` e
+  `engasgos`, todos pelo relógio de verdade; a `DESENHO` traz chamadas de desenho, primitivas, objetos,
+  o passo do Jolt e o tempo médio do frame com e sem tick de física (a diferença é o custo médio de um
+  tick); a `WORLD` traz quebras, pedaços vivos, impactos de míssil, vidros, árvores partidas e o custo
+  do script do `DebrisManager` por tick, separado em estruturas, peças e limpeza.
+  Cada frame acima de 40 ms sai numa linha `ENGASGO` com o que aconteceu desde o anterior (`--hitches`
+  liga só isso; `--hitch-ms=X` muda o limiar). `--marks` separa o tempo de GPU da velocidade por etapa
+  (`wind:forces`, `wind:confine`, `wind:divergence`, `wind:pressure`, `wind:project`, `wind:dens_sources`).
+  `--pressure=jacobi|sor` e `--iters=N` trocam o solver da pressão; `--env=shadows=0,ssao=0,glow=0,
+  splits=2,shadow_dist=200,atlas=2048` desliga partes da cena. **Neste PC, ponha `--screen 0` antes do
+  `--`** (armadilha 33). Números de referência e o que já foi tentado: `docs/DESEMPENHO.md`.
+- **Exportar** (Windows): `godot --headless --path . --export-release "Windows Desktop" build/ProjectVortex.exe`.
+  O `export_presets.cfg` não é versionado: os passos para recriá-lo estão no README. O executável roda
+  com os mesmos argumentos (`build/ProjectVortex.console.exe -- --ef=3 --profile=4` mostra a saída).
 - **Destruição fina**: `--debug-breaks` imprime cada quebra, míssil, vidro e árvore partida com a posição
   (serve para apontar a câmera; **não meça desempenho com ele**, ver armadilha 22). `--no-breaks` e
   `--no-missiles` desligam a quebra por impacto e o míssil de vento, para comparar.
@@ -81,7 +99,8 @@ TornadoModel (CPU)  ──parâmetros──▶  WindSim (GPU, 60 passos/s)  ─�
   (Vatistas n=2 no tangencial, par influxo/subida que fecha a continuidade, camada limite, subvórtices,
   translação) escrito **duas vezes**: `target_wind()` em `inc/wind_common.glslinc` e
   `TornadoModel.wind_at()` em GDScript. O solver (advecção semi-Lagrangiana → forças → vorticidade →
-  confinamento → divergência → Jacobi → projeção, grade colocada) não gera o tornado sozinho: ele
+  confinamento → divergência → pressão por SOR vermelho-preto → projeção, grade colocada; no `high` a
+  velocidade custa 3,4 ms de GPU por passo e a densidade 1,9) não gera o tornado sozinho: ele
   **relaxa para o alvo** (`wind_forces.comp`, "nudging") e acrescenta o que o modelo não tem
   (obstáculos, turbulência, advecção). Longe do eixo o relaxamento é fraco e o solver manda.
 - **Funil visível = física, não arte**. Condensa onde `déficit de pressão ≥ ρ·g·(z_base − z)`. Essa
@@ -98,6 +117,12 @@ TornadoModel (CPU)  ──parâmetros──▶  WindSim (GPU, 60 passos/s)  ─�
 - **Peças soltas**. `DebrisManager` (um nó só, sem script por corpo) recalcula a força em rodízio (20 Hz)
   e a deixa em `constant_force`/`constant_torque`: pressão normal por par de faces da caixa, centro de
   pressão a barlavento (autorrotação), Magnus, sustentação de objeto no chão e rajadas abaixo da grade.
+  A árvore troca de coeficientes ao se soltar (`Aero.free_tree_cn`, `Piece.lift_k = 0`: copa porosa).
+- **Qualidade automática (`scripts/core/auto_quality.gd`, fase 5)**. `choose()` roda na partida, antes de
+  montar a simulação, e só quando não há `--q`. O governador (`update()`, chamado pelo `main` com o tempo
+  real do frame) desce um degrau de `LEVELS` quando o fps mediano de 3 s fica abaixo de 50; quem aplica
+  é `Main._apply_quality_level` (`WindVolumeEffect.set_detail`, `DustParticles.set_fraction`,
+  `RainParticles.set_fraction`, `WorldEnv.debug_set`). A grade do solver nunca muda em execução.
 - **Destruição fina (`scripts/world/fracture.gd`)**. As regras são funções puras em `Fracture` (os testes
   as chamam direto); quem as aplica é o `DebrisManager`, sem sinal de contato nem script por corpo:
   a cada atualização do rodízio ele compara a velocidade da peça solta com a da atualização anterior, e
@@ -166,8 +191,9 @@ levantamento bruto (6 arquivos, com fontes e o que não foi confirmado). `docs/R
 7. **Peça presa não lê o vento no próprio lugar.** Dentro da caixa de obstáculo da casa a grade tem vento
    zero: a `Structure` amostra `ref_points` a 6 m das paredes. Peça recém-solta usa o piso de 60% do
    modelo pelo mesmo motivo (`DebrisManager._apply_wind`).
-8. **A grade colocada com Jacobi não zera a divergência** (sobra ~55%). O critério do autoteste é ela
-   ficar abaixo de 5% de `vmax/R`. Trocar por grade MAC é item do roadmap, não um bug a "consertar" de passagem.
+8. **A grade colocada não zera a divergência** (sobram ~68% por passo, com SOR ou com Jacobi e com
+   qualquer número de iterações: é limite do estêncil). O critério do autoteste é ela ficar abaixo de
+   5% de `vmax/R`. Trocar por grade MAC é item do roadmap, não um bug a "consertar" de passagem.
 9. **Tudo é montado em código.** `scenes/main.tscn` só tem câmera, `WorldEnvironment` e `HUD`.
    Malha de caixa é um `BoxMesh` unitário compartilhado, escalado no `MeshInstance3D` (o Godot instancia).
 10. **Camadas de colisão**: 1 chão e fundações (e tocos) · 2 peça presa (congelada, `FREEZE_MODE_STATIC`) ·
@@ -181,7 +207,9 @@ levantamento bruto (6 arquivos, com fontes e o que não foi confirmado). `docs/R
 14. **Aparência não consome `_rng`.** Em `village.gd`, `_rng` decide traçado, massas e ventos de falha;
     `_vis` e `_tree_vis` decidem espécie, enfeites e tons. Sorteio novo de aparência vai nos dois últimos,
     senão o vilarejo inteiro (e o resultado dos testes de dano) muda de lugar. Os sorteios da fase 3
-    (vento de quebra de cada vidro, esbeltez e raiz de cada árvore) têm o seu gerador, `_fx`.
+    (vento de quebra de cada vidro, esbeltez e raiz de cada árvore) têm o seu gerador, `_fx`, e os
+    enfeites da fase 5 (móveis, lixeiras, fardos) o `_prop_vis`. O carro novo consome os mesmos sete
+    sorteios de `_vis` que as sete caixas do antigo: é de propósito.
 15. **Um material por (shader, parâmetros)**, via `Village._shader_mat()`: nunca um por peça. O que varia
     por peça vai em uniform de instância (`piece_seed`, `piece_offset`, `slope_dir`, `leaf_tint`).
     Painéis da mesma parede dividem a semente e recebem o deslocamento (`_continue_pattern`): assim as
@@ -192,9 +220,10 @@ levantamento bruto (6 arquivos, com fontes e o que não foi confirmado). `docs/R
 17. **Material novo tem de escurecer sob o funil.** Inclua `inc/vortex_common.gdshaderinc`, calcule
     `volume_shadow()` e multiplique a luz direta em `light()` (macro `BOX_LIGHT` nas caixas). Um
     `StandardMaterial3D` não recebe essa sombra: use `paint.gdshader` para cor lisa.
-18. **Depois de editar um `.gdshader`, a primeira execução engasga** (~0,45 s por variante, compilando
-    pipelines; a linha `PERF` mostra `process 4xx`). Descarte essa execução ao medir fps. E meça contra a
-    base na mesma hora, alternando as duas: neste notebook o fps varia ±10% de uma execução para outra.
+18. **Meça contra a base na mesma hora, alternando as duas**: neste notebook o fps varia ±10% de uma
+    execução para outra. (Esta nota dizia que a primeira execução depois de editar um `.gdshader`
+    engasgava ~0,45 s por variante, com `process 4xx` na linha `PERF`: eram as travadas do `present`
+    da armadilha 33, que acontecem em qualquer execução na tela principal deste PC.)
 19. **SSIL e SDFGI estão desligados de propósito** (custam ~12% e ~25% no `high`). O orçamento de
     imagem do chão é o que mais pesa: ele cobre a tela, então leitura de textura que só serve de perto
     ou só no asfalto fica atrás de um `if` em `ground.gdshader`.
@@ -245,6 +274,38 @@ levantamento bruto (6 arquivos, com fontes e o que não foi confirmado). `docs/R
 32. **A chuva tem uma terceira cópia, reduzida, do modelo do vórtice** (`model_wind()` em
     `rain.gdshader`: só ambiente, giro e translação), usada fora da caixa. É cosmética: não a "conserte"
     para ficar igual à armadilha 2, e não tire força nenhuma dela.
-33. **Engasgos de ~140 ms existem desde antes da fase 4** (vários nos primeiros 6 s e um par por volta
-    dos 21 s, com ou sem chuva, som e cabos; medidos na base com o mesmo instrumento). A linha `PERF`
-    agora traz `pior frame`. É assunto da fase 5, não regressão da 4.
+33. **Os "engasgos de ~140 ms" eram travadas de ~500 ms do `present`, e não são do projeto.** Na tela
+    principal deste notebook (o painel de 240 Hz) a janela do Godot trava ~0,5 s de vez em quando,
+    sobretudo nos primeiros 10 s: acontece igual num projeto vazio (0 a 12 travadas em 12 s) e não
+    acontece nas outras telas. O `delta` do `_process` é cortado em 8 passos de física (~133 ms), por isso
+    pareciam "140 ms"; meça engasgo com `Time.get_ticks_usec()` (é o que a linha `ENGASGO` faz).
+    **Toda medição neste PC leva `--screen 0`** (argumento do Godot, antes do `--`). Com isso o maior
+    frame de 36 s de EF3 ou de EF5 no `high` fica em 27–32 ms (152 e 135 fps de mediana; antes da fase 5,
+    99 e 76). Um frame isolado de 40 a 58 ms ainda aparece a cada 4 ou 5 execuções, sem causa identificada.
+34. **SOR da pressão: não mexa em varreduras e `sor_omega` separadamente.** O laço "a pressão de um passo
+    é o chute do seguinte" explode quando `(omega - 1)^varreduras` passa de ~0,35 (medido: 2 varreduras
+    com 1,7 e 6 com 1,85 divergem; o vento vai ao teto de 160 m/s). O padrão é 8 varreduras com 1,6
+    (fator 0,017). Cada meia varredura despacha só a metade da grade em x (`wind_sor.comp` acha a célula
+    pela paridade) e lê e grava a mesma textura como imagem: não a ligue também como sampler no mesmo passe.
+35. **Monitores de física do Godot com o Jolt**: `TIME_PHYSICS_PROCESS` é o maior tick do último
+    segundo (não a média) e `PHYSICS_3D_ACTIVE_OBJECTS`, pares e ilhas dão zero. O tick inteiro é
+    sincronização dos corpos com a cena + scripts + passo do Jolt; o `--profile` mede o script
+    (`WORLD`), o passo do Jolt e a diferença entre frame com e sem tick (`DESENHO`). No EF5 o script do
+    `DebrisManager` são ~2,5 ms (11,5 µs por peça atualizada, dos quais 1,5 da sonda e 2,3 do piso de
+    60% do modelo) e o Jolt menos de 1 ms.
+36. **`DebrisManager.free` é um `Array`** e esconde `Object.free()`: para liberar o nó use `queue_free()`.
+37. **Exportação**: os `.comp` e `.glslinc` são lidos como texto por `GpuKit` e só entram no pacote pelo
+    `include_filter="*.comp, *.glslinc"` do preset; `logs/`, `shots/`, `docs/`, `tools/` e `build/` ficam
+    de fora pelo `exclude_filter` (em `logs/` há `.wav` de depuração com `.import`, que iriam junto).
+    Kernel novo entra sozinho; extensão nova de arquivo lido como texto precisa entrar no filtro.
+38. **Enfeite repartido na quebra** (`Fracture.split_decor`): só o enfeite em cubo unitário e sem rotação
+    é cortado em fatias; o resto vai inteiro para o pedaço mais próximo. A fatia de janela ou porta
+    precisa de `piece_offset` e `piece_whole` (uniforms de instância de `opening.gdshader`) para o
+    desenho continuar de uma fatia para a outra. Enfeite novo com shader que desenha pelo tamanho da
+    caixa (`v_half`) precisa do mesmo tratamento.
+39. **O carro é uma malha em metros** (`CarBuilder`, 5 superfícies, origem no centro da caixa de colisão)
+    com `paint.gdshader` por superfície; a física continua sendo a caixa de 4,4 × 1,25 × 1,8 m. O
+    `paint` aceita malha que não é cubo porque `BOX_VERTEX` trabalha em metros com escala 1.
+40. **O clarão do relâmpago no volume tem direção** (`VolumeParams.flash_dir`, `flash_light()` em
+    `volume_common.glslinc`). O termo antigo, um branco uniforme somado em todo o volume, estourava o
+    funil: não volte a somar `flash` sem o fator de face e de oclusão.

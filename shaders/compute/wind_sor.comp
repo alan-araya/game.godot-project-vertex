@@ -1,0 +1,44 @@
+// Pressão: meia varredura de Gauss-Seidel vermelho-preto com sobre-relaxação (SOR),
+// gravando no lugar. Mesma equação e mesmas condições de contorno do wind_jacobi.comp
+// (faces abertas da caixa: pressão zero; chão e obstáculos: parede).
+//
+// As células de uma cor só leem as da outra, então a varredura no lugar não tem corrida
+// entre threads. Cada despacho cobre só as células da cor PARITY: a grade de trabalho
+// tem metade do tamanho em x e cada thread acha a sua célula pela paridade de x + y + z.
+// Uma varredura completa (as duas cores) custa o mesmo que uma iteração de Jacobi e
+// converge como várias (ver docs/DESEMPENHO.md).
+//
+// Defines: PARITY (0 ou 1).
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(set = 0, binding = 1, r32f) uniform image3D prs;   // pressão (lê e grava)
+layout(set = 0, binding = 2) uniform sampler3D rhs_tex;   // r divergência · g máscara de sólido
+
+#include "inc/wind_common.glslinc"
+
+void main() {
+	ivec3 g = ivec3(gl_GlobalInvocationID);
+	ivec3 N = imageSize(prs);
+	ivec3 c = ivec3(g.x * 2 + ((g.y + g.z + PARITY) & 1), g.y, g.z);
+	if (any(greaterThanEqual(c, N))) return;
+	ivec3 top = N - 1;
+	float h = BOX_SIZE.x / float(N.x);
+
+	vec2 rhs = LOAD(rhs_tex, c).xy;
+	int mask = int(rhs.y + 0.5);
+
+	// soma dos vizinhos abertos e quantos são parede (parede = gradiente zero: sai da conta)
+	float sum = 0.0;
+	float walls = 0.0;
+	if (c.x > 0) { if ((mask & 2) != 0) walls += 1.0; else sum += imageLoad(prs, c + ivec3(-1, 0, 0)).x; }
+	if (c.x < top.x) { if ((mask & 4) != 0) walls += 1.0; else sum += imageLoad(prs, c + ivec3(1, 0, 0)).x; }
+	if (c.y == 0 || (mask & 8) != 0) walls += 1.0; else sum += imageLoad(prs, c + ivec3(0, -1, 0)).x;
+	if (c.y < top.y) { if ((mask & 16) != 0) walls += 1.0; else sum += imageLoad(prs, c + ivec3(0, 1, 0)).x; }
+	if (c.z > 0) { if ((mask & 32) != 0) walls += 1.0; else sum += imageLoad(prs, c + ivec3(0, 0, -1)).x; }
+	if (c.z < top.z) { if ((mask & 64) != 0) walls += 1.0; else sum += imageLoad(prs, c + ivec3(0, 0, 1)).x; }
+	if (walls > 5.5) return;
+
+	float me = imageLoad(prs, c).x;
+	float gs = (sum - rhs.x * h * h) / (6.0 - walls);
+	imageStore(prs, c, vec4(me + SOR_OMEGA * (gs - me), 0.0, 0.0, 0.0));
+}

@@ -18,6 +18,7 @@ layout(set = 0, binding = 0, std140) uniform VolumeParams {
 	vec4 fog;        // rgb cor da névoa do horizonte · w = raio do volume desenhado (m)
 	vec4 sub;        // subvórtices: quantidade, fase, raio da órbita / R, força / vmax
 	vec4 post;       // vinheta, grão, clarão do relâmpago (0..1), modo (0 tornado, 1 furacão)
+	vec4 flash_dir;  // xyz direção da cena para o raio (unitário) · w livre
 } V;
 
 #define CLOUD_BASE   V.box_min.w
@@ -35,6 +36,18 @@ layout(set = 0, binding = 0, std140) uniform VolumeParams {
 #define K_COND  0.085
 #define K_DUST  0.045
 #define K_SMOKE 0.07
+
+// Clarão do relâmpago no volume: luz azulada que vem da direção do raio. O lado virado
+// para ele acende, o de trás fica com um quarto; `open` (0..1) é quanto o ponto está
+// exposto (sombra própria do funil, oclusão do céu). O ganho deixa o lado aceso com
+// ~2,5 vezes a luz normal no pico: antes o termo era um branco uniforme de 3,0 somado
+// em todo o volume, que estourava o funil inteiro (o branco do tone mapping é 6).
+const vec3 FLASH_COLOR = vec3(0.78, 0.85, 1.0);
+const float FLASH_GAIN = 1.5;
+vec3 flash_light(vec3 n, float open) {
+	float facing = dot(n, V.flash_dir.xyz) * 0.5 + 0.5;
+	return FLASH_COLOR * (V.post.z * FLASH_GAIN * (0.25 + 0.75 * facing * facing) * open);
+}
 
 float sstep(float e0, float e1, float x) {
 	float t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);

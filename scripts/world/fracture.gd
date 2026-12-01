@@ -138,20 +138,93 @@ static func plan_shell(size: Vector3) -> Array[Dictionary]:
 	return parts
 
 
-## Plano de quebra de uma peça (vazio = não quebra).
-static func plan(p: Piece, rng: RandomNumberGenerator) -> Array[Dictionary]:
+## Eixo local ao longo do qual a peça é cortada em tábuas (0 = x, 2 = z); -1 quando o
+## plano não são tiras (o galpão, que se desmancha em paredes e cobertura).
+static func split_axis(p: Piece) -> int:
 	var size := p.extent if p.extent != Vector3.ZERO else p.half * 2.0
 	if p.kind == Piece.Kind.SHED and p.breaks_left >= 2:
-		return plan_shell(size)
+		return -1
 	if p.prism:
-		return plan_prism(size, rng)
+		return 0
 	# parede (a espessura é horizontal): tábuas em pé; telhado (espessura em y): corta o lado maior
 	var axis := 0
 	if size.y <= size.x and size.y <= size.z:
 		axis = 0 if size.x >= size.z else 2
 	elif size.x <= size.z:
 		axis = 2
+	return axis
+
+
+## Plano de quebra de uma peça (vazio = não quebra).
+static func plan(p: Piece, rng: RandomNumberGenerator) -> Array[Dictionary]:
+	var size := p.extent if p.extent != Vector3.ZERO else p.half * 2.0
+	var axis := split_axis(p)
+	if axis < 0:
+		return plan_shell(size)
+	if p.prism:
+		return plan_prism(size, rng)
 	return plan_strips(size, axis, rng)
+
+
+## Reparte os enfeites da peça (janela, porta, peitoril, testeira, calha...) entre os
+## pedaços, para não sumirem na quebra. O enfeite em caixa alinhada à peça é cortado nas
+## mesmas linhas das tábuas: cada tábua leva a sua fatia, com o mesmo material e o padrão
+## continuando (`piece_offset` e `piece_whole` dizem ao shader onde a fatia fica no enfeite
+## inteiro). O que está inclinado (cobertura da entrada) ou num galpão (que não se corta
+## em tiras) vai inteiro para o pedaço mais próximo. `axis` é o de split_axis().
+static func split_decor(body: Node3D, skin: MeshInstance3D, parts: Array[Dictionary], pieces: Array[Piece], axis: int) -> int:
+	var cube := Piece.unit_cube()
+	var made := 0
+	for child in body.get_children():
+		var decor := child as MeshInstance3D
+		if decor == null or decor == skin or not decor.visible:
+			continue
+		var t := decor.transform
+		var b := t.basis
+		var straight := decor.mesh == cube and absf(b.x.y) + absf(b.x.z) + absf(b.y.x) + absf(b.y.z) + absf(b.z.x) + absf(b.z.y) < 1.0e-4
+		if axis < 0 or not straight:
+			var best := 0
+			var best_d := 1.0e18
+			for k in parts.size():
+				var d := (parts[k].pos as Vector3).distance_squared_to(t.origin)
+				if d < best_d:
+					best_d = d
+					best = k
+			body.remove_child(decor)
+			decor.transform = Transform3D(b, t.origin - (parts[best].pos as Vector3))
+			pieces[best].body.add_child(decor)
+			made += 1
+			continue
+		var size := Vector3(absf(b.x.x), absf(b.y.y), absf(b.z.z))
+		var lo := t.origin[axis] - size[axis] * 0.5
+		var hi := t.origin[axis] + size[axis] * 0.5
+		var seed_value: Variant = decor.get_instance_shader_parameter(&"piece_seed")
+		var broken: Variant = decor.get_instance_shader_parameter(&"glass_broken")
+		for k in parts.size():
+			var part_pos: Vector3 = parts[k].pos
+			var part_size: Vector3 = parts[k].size
+			var a0 := maxf(lo, part_pos[axis] - part_size[axis] * 0.5)
+			var a1 := minf(hi, part_pos[axis] + part_size[axis] * 0.5)
+			if a1 - a0 < 0.01:
+				continue
+			var slice := MeshInstance3D.new()
+			slice.mesh = cube
+			slice.material_override = decor.material_override
+			slice.cast_shadow = decor.cast_shadow
+			var center := t.origin
+			center[axis] = (a0 + a1) * 0.5
+			var slice_size := size
+			slice_size[axis] = a1 - a0
+			slice.transform = Transform3D(Basis.from_scale(slice_size), center - part_pos)
+			if seed_value != null:
+				slice.set_instance_shader_parameter(&"piece_seed", seed_value)
+			if broken != null:
+				slice.set_instance_shader_parameter(&"glass_broken", broken)
+			slice.set_instance_shader_parameter(&"piece_offset", center - t.origin)
+			slice.set_instance_shader_parameter(&"piece_whole", size * 0.5)
+			pieces[k].body.add_child(slice)
+			made += 1
+	return made
 
 
 ## Troca a peça solta pelos seus pedaços: herdam posição, velocidade linear e angular,
@@ -175,6 +248,7 @@ static func shatter(p: Piece, rng: RandomNumberGenerator) -> Array[Piece]:
 	var offset: Variant = skin.get_instance_shader_parameter(&"piece_offset") if skin != null else null
 	var slope: Variant = skin.get_instance_shader_parameter(&"slope_dir") if skin != null else null
 	var shell := p.kind == Piece.Kind.SHED
+	var axis := split_axis(p)
 	for part in parts:
 		var pos: Vector3 = part.pos
 		var size: Vector3 = part.size
@@ -199,6 +273,7 @@ static func shatter(p: Piece, rng: RandomNumberGenerator) -> Array[Piece]:
 		if slope != null:
 			piece.skin.set_instance_shader_parameter(&"slope_dir", slope)
 		out.append(piece)
+	split_decor(body, skin, parts, out, axis)
 	body.queue_free()
 	return out
 

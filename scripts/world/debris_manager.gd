@@ -53,6 +53,8 @@ const REST_SPEED := 0.3
 ## ela nasce encostada (ou encaixada) nas vizinhas ainda presas e o Jolt a empurra para
 ## fora com um tranco de ~10 m/s, que não é impacto. 0,5 s.
 const RELEASE_GRACE := 30
+## amortecimento angular (1/s) da árvore solta: a copa crava os galhos e não rola. Estimativa.
+const TREE_ROLL_DAMP := 2.5
 ## cor dos cacos de vidro
 const GLASS_COLOR := Color(0.78, 0.88, 0.92)
 
@@ -101,6 +103,16 @@ var enable_missiles := true
 var script_ms_sum := 0.0
 var script_ms_max := 0.0
 var script_ticks := 0
+## para a medição do passo do Jolt e dos engasgos (main._track_frame): relógio (µs) do fim
+## do último tick, quantos ticks já rodaram e o custo do último (ms)
+var last_tick_end := 0
+var ticks_done := 0
+var script_ms_last := 0.0
+## custo por parte do tick (µs): estruturas, peças soltas, limpeza; e chamadas de _apply_wind
+var _part_sum: Array[int] = [0, 0, 0]
+var _part_max: Array[int] = [0, 0, 0]
+var _calls := 0
+var _calls_sum := 0
 
 var debug := false
 var dbg_ratio := 0.0
@@ -182,6 +194,7 @@ func _physics_process(delta: float) -> void:
 			continue
 		_release_all(s, released)
 
+	var t1 := Time.get_ticks_usec()
 	# ---- peças soltas ----------------------------------------------------------
 	var hold := delta * FORCE_SLICES
 	var fslot := _tick % FORCE_SLICES
@@ -205,9 +218,21 @@ func _physics_process(delta: float) -> void:
 		elif (visit & 1) == 0:
 			_apply_wind(p, hold * 2.0, i)
 
+	var t2 := Time.get_ticks_usec()
 	if _tick % 30 == 0:
 		_housekeeping()
-	var ms := (Time.get_ticks_usec() - t0) / 1000.0
+	last_tick_end = Time.get_ticks_usec()
+	_part_sum[0] += t1 - t0
+	_part_sum[1] += t2 - t1
+	_part_sum[2] += last_tick_end - t2
+	_part_max[0] = maxi(_part_max[0], t1 - t0)
+	_part_max[1] = maxi(_part_max[1], t2 - t1)
+	_part_max[2] = maxi(_part_max[2], last_tick_end - t2)
+	_calls_sum += _calls
+	_calls = 0
+	ticks_done += 1
+	var ms := (last_tick_end - t0) / 1000.0
+	script_ms_last = ms
 	script_ms_sum += ms
 	script_ms_max = maxf(script_ms_max, ms)
 	script_ticks += 1
@@ -295,6 +320,13 @@ func _on_released(p: Piece) -> void:
 				print("ÁRVORE partida em %s com %.1f m/s (corte a %.1f m)" % [_where(p.position()), p.peak_wind, float(p.tree.cut)])
 		else:
 			trees_uprooted += 1
+		# Solta, a árvore deixa de ser a caixa-placa da fase 1: arrasto de copa porosa e
+		# perfilada (HWIND) e nenhuma sustentação de placa (ver Aero.free_tree_cn).
+		p.cn = Aero.free_tree_cn(p.half)
+		p.lift_k = 0.0
+		# a copa não rola como a esfera da sua forma de colisão: os galhos cravam no chão
+		# e travam o giro (amortecimento angular: estimativa)
+		p.body.angular_damp = TREE_ROLL_DAMP
 	var where := p.position()
 	piece_released.emit(where, p.kind, p.mass)
 	var wind := probe.wind_at(where + Vector3(0.0, 2.0, 0.0))
@@ -319,6 +351,7 @@ func _apply_wind(p: Piece, hold: float, index: int = -1) -> void:
 	var body := p.body
 	if not is_instance_valid(body) or body.is_queued_for_deletion():
 		return
+	_calls += 1
 	var pos := body.global_position
 	if not body.sleeping and _impact(p, body, pos, index):
 		return
@@ -387,12 +420,12 @@ func _apply_wind(p: Piece, hold: float, index: int = -1) -> void:
 	# Tachikawa 1983; ver docs/pesquisa/03). É o que faz telha e compensado planar longe.
 	var omega := body.angular_velocity
 	var spin := omega.length() * span / rel_speed
-	if spin > 0.05:
+	if spin > 0.05 and p.lift_k > 0.0:
 		var lift_dir := omega.cross(rel_dir)
 		var ll := lift_dir.length()
 		if ll > 0.01:
 			var plate := 4.0 * maxf(half.x * half.y, maxf(half.y * half.z, half.z * half.x))
-			force += lift_dir / ll * (0.5 * RHO * MAGNUS_CL * plate * rel_speed * rel_speed * minf(spin / 0.64, 1.0))
+			force += lift_dir / ll * (0.5 * RHO * MAGNUS_CL * p.lift_k * plate * rel_speed * rel_speed * minf(spin / 0.64, 1.0))
 
 	# amortecimento aerodinâmico da rotação
 	var face := 4.0 * (half.x * half.y + half.y * half.z + half.z * half.x) / 3.0
@@ -411,7 +444,7 @@ func _apply_wind(p: Piece, hold: float, index: int = -1) -> void:
 	if pos.y < span + 0.8:
 		var plan := 4.0 * (absf(basis.x.y) * half.y * half.z + absf(basis.y.y) * half.x * half.z + absf(basis.z.y) * half.x * half.y)
 		var horizontal := Vector2(rel.x, rel.z).length_squared()
-		force.y += 0.5 * RHO * GROUND_LIFT * plan * horizontal
+		force.y += 0.5 * RHO * GROUND_LIFT * p.lift_k * plan * horizontal
 		# Zona morta: peça deitada, parada, com vento que não vence o atrito (0,7; aqui
 		# 0,5 de folga) nem o peso. O atrito estático a seguraria de qualquer jeito, então
 		# a força é zerada e o corpo pode dormir em vez de ficar tremendo no chão.
@@ -655,9 +688,16 @@ func stats_line() -> String:
 		dbg_ratio = 0.0
 	var script_avg := script_ms_sum / maxf(script_ticks, 1.0)
 	var script_peak := script_ms_max
+	var ticks := maxf(script_ticks, 1.0)
+	var parts := "estruturas %.2f (pico %.1f) · peças %.2f (pico %.1f; %.0f atualizações por tick) · limpeza %.2f (pico %.1f)" % [
+		_part_sum[0] / ticks / 1000.0, _part_max[0] / 1000.0, _part_sum[1] / ticks / 1000.0, _part_max[1] / 1000.0, _calls_sum / ticks,
+		_part_sum[2] / ticks / 1000.0, _part_max[2] / 1000.0]
+	_part_sum = [0, 0, 0]
+	_part_max = [0, 0, 0]
+	_calls_sum = 0
 	script_ms_sum = 0.0
 	script_ms_max = 0.0
 	script_ticks = 0
 	return "estruturas=%d peças soltas=%d (total %d, dormindo %d) no ar=%d mais rápida=%.1f m/s mais alta=%.0f m · dano %.0f%% · vento a 3 m %.1f m/s · 1ª falha com %.1f m/s · quebras=%d pedaços=%d (reciclados %d) míssil=%d (soltou %d) vidros=%d árvores partidas=%d desenraizadas=%d · script %.1f ms (pico %.1f)" % [
 		structures.size(), free.size(), released_total, asleep, airborne, fastest, highest, damage_fraction() * 100.0, peak_ground_wind, first_release_wind,
-		breaks_total, fragments.size(), recycled_total, missile_hits, missile_releases, glass_broken, trees_snapped, trees_uprooted, script_avg, script_peak]
+		breaks_total, fragments.size(), recycled_total, missile_hits, missile_releases, glass_broken, trees_snapped, trees_uprooted, script_avg, script_peak] + " = " + parts

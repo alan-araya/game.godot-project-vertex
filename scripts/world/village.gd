@@ -75,6 +75,8 @@ var _tree_vis := RandomNumberGenerator.new()
 ## Sorteios da fase 3 (vento de quebra de cada vidro, esbeltez e raiz de cada árvore):
 ## gerador próprio, para não mexer no traçado nem na aparência das fases 1 e 2.
 var _fx := RandomNumberGenerator.new()
+## Enfeites dos móveis e dos objetos soltos (fase 5): gerador próprio, pelo mesmo motivo.
+var _prop_vis := RandomNumberGenerator.new()
 var _leaf_material: ShaderMaterial
 var _bark_material: ShaderMaterial
 var counts := {"casas": 0, "arvores": 0, "cercas": 0, "carros": 0, "postes": 0, "objetos": 0, "pecas": 0, "troncos": 0}
@@ -88,6 +90,7 @@ func build(p_manager: DebrisManager, p_detail: int, p_seed: int) -> void:
 	_vis.seed = p_seed * 7919 + 13
 	_tree_vis.seed = p_seed * 104729 + 71
 	_fx.seed = p_seed * 15485863 + 29
+	_prop_vis.seed = p_seed * 32452843 + 11
 	_cube = Piece.unit_cube()
 	_footprints.clear()
 	poles.clear()
@@ -173,17 +176,19 @@ func _box_piece(parent: Node3D, xform: Transform3D, size: Vector3, mass: float, 
 
 
 ## Enfeite sem física preso a uma peça (janela, porta, roda): voa junto com ela.
-func _decor(body: Node3D, local: Transform3D, size: Vector3, color: Color, roughness: float = 0.5) -> MeshInstance3D:
-	return _decor_mat(body, local, size, _material(color, roughness))
+func _decor(body: Node3D, local: Transform3D, size: Vector3, color: Color, roughness: float = 0.5, rng: RandomNumberGenerator = null) -> MeshInstance3D:
+	return _decor_mat(body, local, size, _material(color, roughness), rng)
 
 
-func _decor_mat(body: Node3D, local: Transform3D, size: Vector3, material: Material) -> MeshInstance3D:
+## `rng`: de onde sai a semente do padrão (o padrão é `_vis`; os enfeites da fase 5 usam
+## `_prop_vis`, para não deslocar a sequência que decide a aparência das casas).
+func _decor_mat(body: Node3D, local: Transform3D, size: Vector3, material: Material, rng: RandomNumberGenerator = null) -> MeshInstance3D:
 	var mesh := MeshInstance3D.new()
 	mesh.mesh = _cube
 	mesh.material_override = material
 	mesh.transform = local.scaled_local(size)
 	mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	mesh.set_instance_shader_parameter(&"piece_seed", _vis.randf())
+	mesh.set_instance_shader_parameter(&"piece_seed", (rng if rng != null else _vis).randf())
 	body.add_child(mesh)
 	return mesh
 
@@ -475,11 +480,45 @@ func _furniture(root: Node3D, base: Transform3D, W: float, D: float, floor_y: fl
 		var size := Vector3(_rng.randf_range(0.6, 2.0), _rng.randf_range(0.5, 1.6), _rng.randf_range(0.5, 1.0))
 		var at := Vector3(_rng.randf_range(-W * 0.4, W * 0.4), floor_y + size.y * 0.5 + 0.02, _rng.randf_range(-D * 0.38, D * 0.38))
 		var color := Color.from_hsv(_rng.randf_range(0.02, 0.12), _rng.randf_range(0.25, 0.6), _rng.randf_range(0.3, 0.7))
-		var piece := _box_piece(root, base * Transform3D(Basis(Vector3.UP, _rng.randf() * TAU), at), size, size.x * size.y * size.z * 90.0, color, Piece.Kind.PROP)
+		# o móvel é a caixa de sempre (mesma massa e mesma aerodinâmica); a forma diz o que ele é
+		var tall := size.y > 1.1
+		var sofa := not tall and size.x > 1.3
+		var furniture_mat: Material = null
+		if not sofa:
+			furniture_mat = _shader_mat(SH_WOOD, {"base_color": color, "grain_long": not tall, "weather": 0.08})
+		var piece := _box_piece(root, base * Transform3D(Basis(Vector3.UP, _rng.randf() * TAU), at), size, size.x * size.y * size.z * 90.0, color, Piece.Kind.PROP, furniture_mat)
 		piece.cn = 1.1
 		piece.body.sleeping = true
 		manager.add_free(piece)
 		counts.objetos += 1
+		_furnish(piece.body, size, color, tall, sofa)
+
+
+## Enfeites que dão forma ao móvel (sem colisão, voam com ele). Guarda-roupa: fresta das
+## portas e puxadores; sofá: encosto e braços; cômoda ou mesa: gavetas.
+func _furnish(body: Node3D, size: Vector3, color: Color, tall: bool, sofa: bool) -> void:
+	var front := size.z * 0.5
+	var dark := color.darkened(0.55)
+	var metal := Color(0.62, 0.6, 0.55)
+	if tall:
+		_decor(body, _at(0.0, 0.0, front + 0.003), Vector3(0.014, size.y * 0.94, 0.006), dark, 0.9, _prop_vis)
+		for sx: float in [-1.0, 1.0]:
+			_decor(body, _at(sx * 0.06, 0.05, front + 0.02), Vector3(0.022, 0.16, 0.03), metal, 0.3, _prop_vis)
+		_decor(body, _at(0.0, size.y * 0.5 + 0.015, 0.0), Vector3(size.x + 0.05, 0.03, size.z + 0.04), color.darkened(0.2), 0.7, _prop_vis)
+	elif sofa:
+		var cloth := color.lerp(Color(0.42, 0.44, 0.48), 0.35)
+		_decor(body, _at(0.0, size.y * 0.5 + 0.2, -front + 0.1), Vector3(size.x, 0.42, 0.2), cloth.darkened(0.08), 0.95, _prop_vis)
+		for sx: float in [-1.0, 1.0]:
+			_decor(body, _at(sx * (size.x * 0.5 - 0.09), size.y * 0.5 + 0.09, 0.0), Vector3(0.18, 0.2, size.z), cloth.darkened(0.15), 0.95, _prop_vis)
+		# costura entre as almofadas do assento
+		_decor(body, _at(0.0, size.y * 0.5 + 0.002, 0.08), Vector3(0.012, 0.006, size.z - 0.2), cloth.darkened(0.5), 0.95, _prop_vis)
+	else:
+		var drawers := 2 if size.y > 0.75 else 1
+		for k in drawers:
+			var y := size.y * (float(k + 1) / float(drawers + 1) - 0.5)
+			_decor(body, _at(0.0, y - size.y * 0.5 / float(drawers + 1), front + 0.003), Vector3(size.x * 0.92, 0.012, 0.006), dark, 0.9, _prop_vis)
+			_decor(body, _at(0.0, y, front + 0.018), Vector3(0.14, 0.022, 0.03), metal, 0.3, _prop_vis)
+		_decor(body, _at(0.0, size.y * 0.5 + 0.012, 0.0), Vector3(size.x + 0.04, 0.024, size.z + 0.03), color.darkened(0.15), 0.6, _prop_vis)
 
 
 # ---- galpão e trailer ---------------------------------------------------------------
@@ -628,31 +667,42 @@ func _cars() -> void:
 
 ## Carro: corpo solto de 1500 kg. Não tem ligação nenhuma: quem o segura é o atrito.
 ## Em túnel de vento um sedã tomba com ~52 m/s e desliza antes disso (Schmidlin et al.).
+##
+## A física é a caixa de sempre (4,4 × 1,25 × 1,8 m, mesmos coeficientes). O desenho é a
+## malha do CarBuilder (fase 5): carroceria com capô e porta-malas, cabine com vidros,
+## caixas de roda, rodas redondas, para-choques, faróis e lanternas.
 func _car(xform: Transform3D) -> void:
-	var L := 4.4
-	var Wd := 1.8
-	var Hb := 0.75
+	var L := CarBuilder.LENGTH
+	var Wd := CarBuilder.WIDTH
 	var body := RigidBody3D.new()
 	var color: Color = CAR_COLORS[_rng.randi() % CAR_COLORS.size()]
 	var shape := CollisionShape3D.new()
 	var box := BoxShape3D.new()
-	box.size = Vector3(L, 1.25, Wd)
+	box.size = Vector3(L, CarBuilder.HEIGHT, Wd)
 	shape.shape = box
 	body.add_child(shape)
-	_decor(body, Transform3D(Basis.IDENTITY, Vector3(0.0, -0.1, 0.0)), Vector3(L, Hb, Wd), color, 0.3)
-	_decor(body, Transform3D(Basis.IDENTITY, Vector3(-0.2, 0.52, 0.0)), Vector3(L * 0.5, 0.55, Wd * 0.9), color.darkened(0.15), 0.3)
-	_decor(body, Transform3D(Basis.IDENTITY, Vector3(-0.2, 0.54, 0.0)), Vector3(L * 0.5 + 0.04, 0.4, Wd * 0.92), Color(0.07, 0.09, 0.11), 0.1)
-	for wx: float in [-1.35, 1.35]:
-		for wz: float in [-0.85, 0.85]:
-			_decor(body, Transform3D(Basis.IDENTITY, Vector3(wx, -0.42, wz)), Vector3(0.66, 0.66, 0.24), Color(0.05, 0.05, 0.05), 0.9)
-	for child in body.get_children():
-		if child is MeshInstance3D:
-			(child as MeshInstance3D).cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	var mesh := MeshInstance3D.new()
+	mesh.mesh = CarBuilder.mesh()
+	mesh.set_surface_override_material(0, _material(color, 0.28, 0.35))
+	mesh.set_surface_override_material(1, _material(Color(0.04, 0.055, 0.07), 0.06))
+	mesh.set_surface_override_material(2, _material(Color(0.045, 0.045, 0.05), 0.85))
+	mesh.set_surface_override_material(3, _material(Color(0.72, 0.73, 0.75), 0.25, 0.6))
+	mesh.set_surface_override_material(4, _material(Color(0.5, 0.03, 0.03), 0.3))
+	# as sete caixas do carro antigo consumiam sete sorteios de `_vis`: a sequência (e com
+	# ela a aparência das casas que vêm depois) continua a mesma
+	mesh.set_instance_shader_parameter(&"piece_seed", _vis.randf())
+	for k in 6:
+		_vis.randf()
+	mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	body.add_child(mesh)
 	add_child(body)
-	body.global_transform = xform * Transform3D(Basis.IDENTITY, Vector3(0.0, 0.78, 0.0))
+	# apoiado no chão: o centro da caixa a meia altura (antes nascia 15 cm acima e caía ao acordar)
+	body.global_transform = xform * Transform3D(Basis.IDENTITY, Vector3(0.0, CarBuilder.HEIGHT * 0.5 + 0.01, 0.0))
 	var piece := Piece.wrap(body, Vector3(L * 0.5, 0.62, Wd * 0.5), 1500.0, Piece.Kind.CAR)
 	piece.cn = 0.9
 	piece.color = color
+	if manager.log_events:
+		print("CARRO em (%.0f, %.0f), rumo %.0f graus" % [body.global_position.x, body.global_position.z, rad_to_deg(body.global_rotation.y)])
 	body.sleeping = true
 	manager.add_free(piece)
 	counts.carros += 1
@@ -827,5 +877,15 @@ func _props() -> void:
 		var piece := _box_piece(self, Transform3D(Basis(Vector3.UP, _rng.randf() * TAU), at), size, size.x * size.y * size.z * density, color, Piece.Kind.PROP, prop_mat)
 		piece.body.sleeping = true
 		manager.add_free(piece)
+		if roll < 0.35:
+			# lixeira: tampa mais larga, puxador e duas rodas atrás
+			_decor(piece.body, _at(0.0, size.y * 0.5 + 0.03, 0.02), Vector3(0.66, 0.07, 0.7), color.darkened(0.3), 0.6, _prop_vis)
+			_decor(piece.body, _at(0.0, size.y * 0.5 - 0.06, -size.z * 0.5 - 0.035), Vector3(0.42, 0.035, 0.05), color.darkened(0.45), 0.6, _prop_vis)
+			for sx: float in [-1.0, 1.0]:
+				_decor(piece.body, _at(sx * 0.27, -size.y * 0.5 + 0.09, -size.z * 0.5 + 0.02), Vector3(0.05, 0.19, 0.19), Color(0.05, 0.05, 0.05), 0.9, _prop_vis)
+		elif roll < 0.6:
+			# fardo de feno: dois barbantes em volta
+			for sx: float in [-1.0, 1.0]:
+				_decor(piece.body, _at(sx * 0.36, 0.0, 0.0), Vector3(0.025, size.y + 0.012, size.z + 0.012), Color(0.28, 0.22, 0.12), 0.9, _prop_vis)
 		counts.objetos += 1
 		placed += 1

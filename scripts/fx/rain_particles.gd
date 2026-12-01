@@ -82,6 +82,13 @@ func _make_system(system_name: String, count: int, hail: int) -> GPUParticles3D:
 	return p
 
 
+## Fração das gotas e pedras desenhadas (governador de qualidade). Só o desenho: quanto
+## chove (som, chão molhado) não muda.
+func set_fraction(fraction: float) -> void:
+	for m: ShaderMaterial in [_rain_mat, _hail_mat]:
+		m.set_shader_parameter("draw_fraction", clampf(fraction, 0.0, 1.0))
+
+
 ## Intensidade da chuva (0..1) num ponto do chão, pelas mesmas contas do shader.
 func rate_at(p: Vector3, model: TornadoModel) -> float:
 	var a := _amounts(model)

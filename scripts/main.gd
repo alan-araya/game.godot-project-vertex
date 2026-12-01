@@ -3,7 +3,8 @@ extends Node3D
 ## detritos, o raymarch do funil e o HUD.
 ##
 ## Argumentos do projeto (depois de `--` na linha de comando):
-##   --q=low|medium|high|ultra     preset de qualidade (padrão: high)
+##   --q=low|medium|high|ultra     preset de qualidade (sem isto: escolhido pela GPU, com o
+##                                 governador de qualidade ligado; ver AutoQuality)
 ##   --ef=0..5                     classe do tornado (padrão: 3)
 ##   --hurricane=0..5              modo furacão (vento reto), categoria Saffir-Simpson
 ##   --still --at=x,z              tornado parado num ponto (padrão: anda pelo vilarejo)
@@ -35,6 +36,15 @@ extends Node3D
 ##   --shot=<base.png> --shot-times=3,6,10 --quit-after-shot   série no tempo
 ##   --profile=S                   imprime fps, passos/s e tempo de GPU a cada S segundos
 ##   --diag                        com --profile, mede a divergência antes/depois da projeção
+##   --marks                       com --profile, tempo de GPU de cada etapa da velocidade
+##   --env=chave=valor,...         depuração do custo da cena: shadows=0|1, shadow_dist=m, splits=2|4,
+##                                 atlas=lado, ssao=0|1, glow=0|1 (WorldEnv.debug_set)
+##   --hitches                     imprime os engasgos (frames acima de 40 ms) sem o resto do --profile
+##   --hitch-ms=X                  limiar do engasgo em ms (padrão 40)
+##   --governor=0|1                desliga ou liga o governador de qualidade (sem --q ele já vem ligado)
+##   --governor-test=FPS           depuração: o governador age como se o fps mediano fosse este
+##   --no-probe --no-render-time   depuração: sem a leitura da sonda, sem a medição de render do Godot
+##   --pressure=sor|jacobi --iters=N   solver da pressão e número de varreduras (para medir)
 ##   --debug-breaks                imprime cada quebra, míssil, vidro e árvore partida, com a posição
 ##   --no-breaks --no-missiles     desliga a quebra por impacto ou o míssil de vento (para medir)
 ##   --selftest                    confere a GPU contra o modelo analítico e sai
@@ -67,6 +77,8 @@ var sound: SoundManager
 var ui_layer: CanvasLayer
 var panel: TuningPanel
 var menu: StartMenu
+## qualidade automática: escolha do preset na partida e governador em execução (AutoQuality)
+var governor: AutoQuality
 
 ## Argumentos que sobrevivem ao recarregar a cena (a tela inicial troca o preset de
 ## qualidade recarregando tudo): passam por cima dos da linha de comando.
@@ -97,8 +109,38 @@ var _profile_clock := 0.0
 var _phys_sum := 0.0
 var _phys_max := 0.0
 var _phys_n := 0
-## frame mais longo (s) desde a última linha PERF
+## frame mais longo (s) desde a última linha PERF, pelo relógio de verdade (o `delta` do
+## Godot é cortado em 8 passos de física, ~133 ms, e esconde os engasgos maiores)
 var _worst_frame := 0.0
+## relógio do frame anterior (µs) e os tempos reais dos frames do intervalo (ms)
+var _last_usec := 0
+var _frame_ms := PackedFloat32Array()
+var _hitches := 0
+## tempo do script deste nó no frame anterior (ms)
+var _script_ms := 0.0
+## passo do servidor de física (Jolt), medido do fim do último _physics_process do
+## DebrisManager até o começo do _process: soma, pico e amostras do intervalo
+var _jolt_sum := 0.0
+var _jolt_max := 0.0
+var _jolt_n := 0
+var _jolt_seen := 0
+## tempo real somado dos frames que tiveram tick de física e dos que não tiveram
+var _tick_ms := 0.0
+var _tick_n := 0
+var _idle_ms := 0.0
+var _idle_n := 0
+## contadores de pipelines compilados (Performance.PIPELINE_COMPILATIONS_*) no frame anterior
+var _pipelines := PackedInt32Array([0, 0, 0, 0, 0])
+## o que aconteceu desde o frame anterior (para explicar um engasgo)
+var _marks := PackedStringArray()
+var _seen := {"soltas": 0, "quebras": 0, "pedacos": 0, "reciclados": 0, "vidros": 0, "raios": 0, "cabos": 0, "partidas": 0}
+## acima disto (ms) o frame conta como engasgo e, com --profile, é impresso
+const HITCH_MS := 40.0
+## com --profile ou --hitches: mede o tempo real de cada frame e imprime os engasgos
+var _track_frames := false
+var _hitch_ms := HITCH_MS
+var _prev_steps := 0
+var _prev_ticks := 0
 ## tempo de render do viewport (ms, medido pelo Godot) somado desde a última linha PERF
 var _render_cpu := 0.0
 var _render_gpu := 0.0
@@ -131,11 +173,35 @@ func _ready() -> void:
 	if not restart_args.is_empty():
 		args.merge(restart_args, true)
 		restart_args = {}
-	quality = SimConfig.preset(str(args.get("q", "high")))
+	# Sem --q o preset é escolhido pela GPU (palpite pelo nome + medição de alguns passos do
+	# solver) e o governador de qualidade fica ligado. --q=... desliga os dois.
+	var auto := not args.has("q")
+	var preset_name := str(args.get("q", "high"))
+	if auto:
+		var pick := AutoQuality.choose(RenderingServer.get_video_adapter_name(), RenderingServer.get_video_adapter_type())
+		preset_name = str(pick.name)
+		print("Qualidade automática: %s · palpite pelo nome: %s · passo do solver medido: %s -> preset %s (em %d ms)" % [
+			RenderingServer.get_video_adapter_name(), pick.guess, pick.log, pick.name, Time.get_ticks_msec() - t0])
+	quality = SimConfig.preset(preset_name)
+	quality["auto"] = auto
+	governor = AutoQuality.new()
+	governor.enabled = (auto or str(args.get("governor", "0")) == "1") and str(args.get("governor", "1")) != "0" and not args.has("selftest")
+	governor.fake_fps = float(args.get("governor-test", 0.0))
+	if governor.fake_fps > 0.0:
+		governor.enabled = true
+	# medições: --pressure=jacobi|sor troca o solver da pressão e --iters=N o número de
+	# iterações (Jacobi) ou de varreduras (SOR)
+	if args.has("pressure"):
+		quality["pressure"] = str(args.pressure)
+	if args.has("iters"):
+		quality["jacobi"] = int(args.iters)
+		quality["sor"] = int(args.iters)
 	time_scale = float(args.get("time-scale", 1.0))
 	_profile_every = float(args.get("profile", 0.0))
-	if _profile_every > 0.0:
+	if _profile_every > 0.0 and not args.has("no-render-time"):
 		RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), true)
+	_track_frames = _profile_every > 0.0 or args.has("hitches")
+	_hitch_ms = float(args.get("hitch-ms", HITCH_MS))
 	_rng.seed = int(args.get("seed", 7))
 	_bolt_rng.seed = int(args.get("seed", 7)) * 7919 + 3
 	if args.has("lightning-at"):
@@ -167,6 +233,7 @@ func _ready() -> void:
 			sim.u[kv[0]] = float(kv[1])
 		else:
 			push_warning("--set: parâmetro desconhecido: " + pair)
+	sim.detail_marks = args.has("marks")
 	probe = WindProbe.new(sim, model)
 	obstacles = ObstacleMap.new(sim.obst_size)
 
@@ -182,6 +249,11 @@ func _ready() -> void:
 	# ---- mundo ---------------------------------------------------------------
 	world = WorldEnv.new()
 	world.setup(self, world_environment)
+	# medições do custo de cada parte da cena (--env=chave=valor,...)
+	for pair in str(args.get("env", "")).split(",", false):
+		var ev := pair.split("=")
+		if ev.size() == 2:
+			world.debug_set(ev[0], float(ev[1]))
 
 	debris = DebrisManager.new()
 	debris.name = "Debris"
@@ -585,6 +657,7 @@ func _sim_step() -> void:
 			_respawn_storm()
 	if obstacles.rebuild():
 		sim.set_obstacles(obstacles.heights)
+		mark("mapa de obstáculos refeito")
 	RenderingServer.call_on_render_thread(sim.step_gpu.bind(sim.prepare_step()))
 	sim_time += SIM_DT
 	_sim_steps += 1
@@ -593,9 +666,16 @@ func _sim_step() -> void:
 func _process(delta: float) -> void:
 	if not _booted:
 		return
+	var frame_start := Time.get_ticks_usec()
+	var real_ms := (frame_start - _last_usec) / 1000.0 if _last_usec > 0 else delta * 1000.0
+	_last_usec = frame_start
+	if _track_frames:
+		_track_frame(real_ms, frame_start)
+	if governor.update(real_ms / 1000.0, not paused and menu == null):
+		_apply_quality_level()
 	_clock += delta
 	_frames += 1
-	_worst_frame = maxf(_worst_frame, delta)
+	_worst_frame = maxf(_worst_frame, real_ms / 1000.0)
 	_steer(delta)
 
 	var steps := 0
@@ -607,9 +687,10 @@ func _process(delta: float) -> void:
 			steps += 1
 		if _acc > SIM_DT:
 			_acc = 0.0
+	_prev_steps = steps
 	if steps > 0:
 		RenderingServer.call_on_render_thread(sim.after_steps_gpu)
-		if _frames % 3 == 0:
+		if _frames % 3 == 0 and not args.has("no-probe"):
 			RenderingServer.call_on_render_thread(probe.request_gpu)
 	debris.time_scale = 0.0 if paused else time_scale
 
@@ -650,6 +731,71 @@ func _process(delta: float) -> void:
 	_auto_shot()
 	if args.has("quit-after") and _clock >= float(args["quit-after"]):
 		_quit()
+	_script_ms = (Time.get_ticks_usec() - frame_start) / 1000.0
+
+
+## O governador baixou um degrau: aplica o que ele pede (nada disto muda a física; a grade
+## do solver fica como está) e avisa no HUD.
+func _apply_quality_level() -> void:
+	var level: Dictionary = AutoQuality.LEVELS[governor.level]
+	volume.set_detail(float(quality.scale) * float(level.scale), maxi(16, int(float(quality.steps) * float(level.steps))))
+	if dust != null:
+		dust.set_fraction(float(level.dust))
+	if rain != null:
+		rain.set_fraction(float(level.rain))
+	world.debug_set("shadow_dist", float(level.shadow))
+	world.debug_set("atlas", float(level.atlas))
+	world.debug_set("ssao", 1.0 if level.ssao else 0.0)
+	hud.set_notice(governor.notice)
+	print("GOVERNADOR t=%.1fs %s" % [_clock, governor.notice])
+
+
+## Anota um acontecimento deste frame (aparece na linha ENGASGO se o frame seguinte demorar).
+func mark(text: String) -> void:
+	if _track_frames and _marks.size() < 12:
+		_marks.append(text)
+
+
+## Com --profile: guarda o tempo real do frame, mede o passo do Jolt e, se o frame passou
+## de HITCH_MS, imprime o que aconteceu desde o anterior (o que se soltou, o que quebrou,
+## quantos pipelines o Godot compilou) para achar a causa.
+func _track_frame(real_ms: float, now: int) -> void:
+	_frame_ms.append(real_ms)
+	if debris.ticks_done != _jolt_seen:
+		_jolt_seen = debris.ticks_done
+		var jolt := (now - debris.last_tick_end) / 1000.0
+		_jolt_sum += jolt
+		_jolt_max = maxf(_jolt_max, jolt)
+		_jolt_n += 1
+		_tick_ms += real_ms
+		_tick_n += 1
+	else:
+		_idle_ms += real_ms
+		_idle_n += 1
+	var counts := PackedInt32Array()
+	for monitor: Performance.Monitor in [Performance.PIPELINE_COMPILATIONS_CANVAS, Performance.PIPELINE_COMPILATIONS_MESH,
+			Performance.PIPELINE_COMPILATIONS_SURFACE, Performance.PIPELINE_COMPILATIONS_DRAW, Performance.PIPELINE_COMPILATIONS_SPECIALIZATION]:
+		counts.append(int(Performance.get_monitor(monitor)))
+	var now_seen := {"soltas": debris.released_total, "quebras": debris.breaks_total, "pedacos": debris.fragments_total,
+		"reciclados": debris.recycled_total, "vidros": debris.glass_broken, "raios": _strikes,
+		"cabos": lines.broken if lines != null else 0, "partidas": debris.trees_snapped}
+	if real_ms >= _hitch_ms and _clock > 0.2:
+		_hitches += 1
+		var what := PackedStringArray()
+		for key: String in now_seen:
+			var d: int = int(now_seen[key]) - int(_seen[key])
+			if d != 0:
+				what.append("%s +%d" % [key, d])
+		what.append_array(_marks)
+		what.append("passos de vento no frame anterior: %d, ticks de física neste: %d" % [_prev_steps, debris.ticks_done - _prev_ticks])
+		print("ENGASGO t=%.2fs %.0f ms | script do frame anterior %.1f ms · script da física %.1f ms · jolt %.1f ms | pipelines novos: tela %d malha %d superfície %d desenho %d especialização %d | %s" % [
+			_clock, real_ms, _script_ms, debris.script_ms_last, (now - debris.last_tick_end) / 1000.0 if debris.ticks_done > 0 else 0.0,
+			counts[0] - _pipelines[0], counts[1] - _pipelines[1], counts[2] - _pipelines[2], counts[3] - _pipelines[3], counts[4] - _pipelines[4],
+			", ".join(what) if not what.is_empty() else "nada de novo"])
+	_pipelines = counts
+	_seen = now_seen
+	_prev_ticks = debris.ticks_done
+	_marks.clear()
 
 
 ## Relâmpago: sorteia a descarga, acende o raio (LightningBolt) e o clarão, que vem da
@@ -670,6 +816,10 @@ func _lightning(delta: float) -> void:
 		var around := camera.global_position
 		bolt.strike(_bolt_rng, around, float(sim.u.cloud_base), bearing, range_m)
 		world.aim_flash(bolt.light_point(), camera.target)
+		var to_bolt := bolt.light_point() - camera.target
+		if to_bolt.length_squared() > 1.0:
+			volume.flash_dir = to_bolt.normalized()
+		mark("raio")
 		sound.thunder(bolt.distance, bolt.light_point())
 		_strikes += 1
 	# o clarão segue os pulsos do raio; de longe ilumina menos (220 m / distância: estimativa)
@@ -709,9 +859,33 @@ func _measure(dt: float) -> void:
 		if _profile_clock >= _profile_every:
 			_profile_clock = 0.0
 			var frames := maxf(_phys_n, 1.0)
-			print("PERF t=%.1fs fps=%.1f sim=%.1f Hz volume=%dx%d sonda=%d (atraso %d passos) | %s · pior frame %.0f ms · render méd cpu %.2f gpu %.2f ms" % [
+			# fps do intervalo inteiro pelo relógio de verdade, e o percentil 99 do tempo de frame
+			var sorted := _frame_ms.duplicate()
+			sorted.sort()
+			var total_ms := 0.0
+			for ms in sorted:
+				total_ms += ms
+			var count := sorted.size()
+			var p99: float = sorted[mini(count - 1, int(count * 0.99))] if count > 0 else 0.0
+			print("PERF t=%.1fs fps=%.1f sim=%.1f Hz volume=%dx%d sonda=%d (atraso %d passos) | %s · pior frame %.0f ms · render méd cpu %.2f gpu %.2f ms · fps int=%.1f · p99 %.1f ms · engasgos %d" % [
 				_clock, fps, sim_rate, volume.volume_size.x, volume.volume_size.y, probe.readbacks, probe.latency_frames, _gpu_times(), _worst_frame * 1000.0,
-				_render_cpu / frames, _render_gpu / frames])
+				_render_cpu / frames, _render_gpu / frames, count * 1000.0 / maxf(total_ms, 1.0), p99, _hitches])
+			# "frame com tick" contra "frame sem tick": a diferença é o custo médio de um tick de
+			# física inteiro (sincronização dos corpos com a cena + scripts + passo do Jolt)
+			# (os monitores de corpos ativos e de pares de colisão do Godot dão zero com o Jolt)
+			print("DESENHO chamadas %d · primitivas %d · objetos %d | FÍSICA jolt méd %.1f pico %.1f ms · frame com tick %.2f ms, sem tick %.2f ms" % [
+				int(Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME)), int(Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME)),
+				int(Performance.get_monitor(Performance.RENDER_TOTAL_OBJECTS_IN_FRAME)),
+				_jolt_sum / maxf(_jolt_n, 1.0), _jolt_max, _tick_ms / maxf(_tick_n, 1.0), _idle_ms / maxf(_idle_n, 1.0)])
+			_tick_ms = 0.0
+			_tick_n = 0
+			_idle_ms = 0.0
+			_idle_n = 0
+			_frame_ms.clear()
+			_hitches = 0
+			_jolt_sum = 0.0
+			_jolt_max = 0.0
+			_jolt_n = 0
 			_worst_frame = 0.0
 			_render_cpu = 0.0
 			_render_gpu = 0.0
@@ -733,7 +907,7 @@ func _gpu_times() -> String:
 	var parts := PackedStringArray()
 	for i in count - 1:
 		var ms := float(rd.get_captured_timestamp_gpu_time(i + 1) - rd.get_captured_timestamp_gpu_time(i)) / 1e6
-		if ms >= 0.3:
+		if ms >= (0.05 if args.has("marks") else 0.3):
 			# com a medição de render ligada o Godot põe as suas marcas: a do viewport é a cena
 			var mark := rd.get_captured_timestamp_name(i)
 			parts.append("%s %.1f" % ["cena" if mark.begins_with("vp_begin") else mark, ms])

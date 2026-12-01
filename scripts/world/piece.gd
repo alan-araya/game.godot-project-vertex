@@ -25,6 +25,9 @@ var normal_local := Vector3.UP
 var area := 1.0
 ## coeficiente de força normal da face (placa plana ~1,2; copa de árvore porosa ~0,35)
 var cn := 1.2
+## multiplicador da sustentação de objeto apoiado no chão e do Magnus quando solta
+## (1 = placa ou caixa fechada; 0 = corpo poroso, como a copa de uma árvore)
+var lift_k := 1.0
 ## vento de falha nominal (m/s), com tudo em volta ainda no lugar
 var v_fail := 50.0
 ## resistência (N) com todas as ligações inteiras

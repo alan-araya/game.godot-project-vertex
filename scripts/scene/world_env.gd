@@ -139,6 +139,25 @@ func setup(root: Node3D, world_environment: WorldEnvironment) -> void:
 	root.add_child(ground)
 
 
+## Liga, desliga ou muda uma parte cara da cena (para medir, e para o governador de qualidade).
+func debug_set(key: String, value: float) -> void:
+	match key:
+		"shadows":
+			sun.shadow_enabled = value > 0.5
+		"shadow_dist":
+			sun.directional_shadow_max_distance = value
+		"splits":
+			sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS if value < 3.0 else DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
+		"atlas":
+			RenderingServer.directional_shadow_atlas_set_size(int(value), true)
+		"ssao":
+			environment.ssao_enabled = value > 0.5
+		"glow":
+			environment.glow_enabled = value > 0.5
+		_:
+			push_warning("WorldEnv.debug_set: chave desconhecida: " + key)
+
+
 func set_flash(amount: float) -> void:
 	flash_light.light_energy = amount * 2.2
 
