@@ -9,6 +9,13 @@ extends Node
 ##    `constant_force` / `constant_torque` do corpo;
 ##  - cada peça que se solta avisa as partículas (lascas) e o solver (baforada de pó),
 ##    e a estrutura refaz a sua caixa no mapa de obstáculos do vento.
+##
+## Fase 3 (regras em Fracture): a cada atualização do rodízio a velocidade da peça solta
+## é comparada com a da atualização anterior. O que a força do vento e a gravidade não
+## explicam é o impulso de um contato. Daí saem, sem sinal de contato nem script por corpo:
+##  - a quebra: painel, empena, cerca e galpão que batem forte viram tábuas e placas;
+##  - o míssil de vento: detrito rápido que bate numa peça presa tira resistência dela;
+##  - e, pelo vento, o vidro que estilhaça e os galhos que saem antes de a árvore cair.
 
 const RHO := SimConfig.RHO_AIR
 ## rodízio: cada peça solta é atualizada uma vez a cada FORCE_SLICES ticks de física
@@ -28,6 +35,26 @@ const MAGNUS_CL := 0.42
 const TURBULENCE := 0.3
 ## vento (m/s) em que a cobertura do telhado começa a se soltar
 const SHED_WIND := 28.0
+## teto de pedaços (tábuas e placas) vivos ao mesmo tempo: os mais antigos e parados são
+## reciclados para dar lugar aos novos
+const MAX_FRAGMENTS := 320
+## Os pedaços só usam a folga que as peças inteiras deixam sob MAX_FREE, menos esta
+## reserva; com o vilarejo quase todo no chão (EF5) o teto de pedaços cai até o mínimo.
+const FRAGMENT_RESERVE := 200
+const MIN_FRAGMENTS := 80
+## quebras por tick de física (cada uma cria de 3 a 6 corpos)
+const BREAKS_PER_TICK := 1
+## um pedaço só pode ser reciclado depois deste tempo solto (s) e abaixo desta velocidade (m/s)
+const RECYCLE_AGE := 3.0
+const RECYCLE_SPEED := 1.0
+## abaixo desta velocidade (m/s) a peça deitada no chão conta como parada
+const REST_SPEED := 0.3
+## Ticks de física depois de se soltar em que a peça não quebra nem conta como míssil:
+## ela nasce encostada (ou encaixada) nas vizinhas ainda presas e o Jolt a empurra para
+## fora com um tranco de ~10 m/s, que não é impacto. 0,5 s.
+const RELEASE_GRACE := 30
+## cor dos cacos de vidro
+const GLASS_COLOR := Color(0.78, 0.88, 0.92)
 
 var probe: WindProbe
 var model: TornadoModel
@@ -42,11 +69,31 @@ var free: Array[Piece] = []
 ## estatísticas para o HUD e para os testes
 var released_total := 0
 var airborne := 0
+var asleep := 0
 var fastest := 0.0
 var highest := 0.0
 var peak_ground_wind := 0.0
 var first_release_wind := 0.0
 var shed_events := 0
+## fase 3
+var fragments: Array[Piece] = []
+var breaks_total := 0
+var fragments_total := 0
+var recycled_total := 0
+var missile_hits := 0
+var missile_releases := 0
+var glass_broken := 0
+var trees_snapped := 0
+var trees_uprooted := 0
+## imprime cada quebra, impacto e árvore partida com a posição (--debug-breaks)
+var log_events := false
+## liga ou desliga cada regra (para medir e para os testes A/B)
+var enable_breaks := true
+var enable_missiles := true
+## custo do script deste nó por tick de física (ms): média e pico desde a última linha WORLD
+var script_ms_sum := 0.0
+var script_ms_max := 0.0
+var script_ticks := 0
 
 var debug := false
 var dbg_ratio := 0.0
@@ -56,6 +103,9 @@ var _tick := 0
 var _time := 0.0
 var _next_id := 1
 var _puff_budget := 0
+var _break_budget := 0
+var _delta := 1.0 / 60.0
+var _rng := RandomNumberGenerator.new()
 
 
 func setup(p_probe: WindProbe, p_model: TornadoModel, p_sim: WindSim, p_obstacles: ObstacleMap) -> void:
@@ -85,6 +135,15 @@ func clear() -> void:
 		obstacles.set_boxes(s.id, [] as Array[AABB])
 	structures.clear()
 	free.clear()
+	fragments.clear()
+	breaks_total = 0
+	fragments_total = 0
+	recycled_total = 0
+	missile_hits = 0
+	missile_releases = 0
+	glass_broken = 0
+	trees_snapped = 0
+	trees_uprooted = 0
 	released_total = 0
 	first_release_wind = 0.0
 	peak_ground_wind = 0.0
@@ -93,9 +152,12 @@ func clear() -> void:
 func _physics_process(delta: float) -> void:
 	if probe == null or time_scale <= 0.0:
 		return
+	var t0 := Time.get_ticks_usec()
 	_tick += 1
 	_time += delta * time_scale
 	_puff_budget = 3
+	_break_budget = BREAKS_PER_TICK
+	_delta = delta
 
 	# ---- estruturas ----------------------------------------------------------
 	var slot := _tick % STRUCT_SLICES
@@ -105,21 +167,43 @@ func _physics_process(delta: float) -> void:
 			continue
 		var released := s.evaluate(probe)
 		_shed_covering(s)
+		if s.is_tree:
+			_shed_branches(s)
+		if not s.shattered.is_empty():
+			_glass_bursts(s)
 		if released.is_empty():
 			continue
-		for p in released:
-			_on_released(p)
-		obstacles.set_boxes(s.id, s.obstacle_boxes())
+		_release_all(s, released)
 
 	# ---- peças soltas ----------------------------------------------------------
 	var hold := delta * FORCE_SLICES
 	var fslot := _tick % FORCE_SLICES
 	var count := free.size()
+	# Nem toda peça precisa das 20 atualizações por segundo: os pedaços (tábuas) vão a
+	# cada duas voltas do rodízio (10 Hz) e quem está dormindo no chão a cada quatro
+	# (5 Hz: é só para o vento poder acordá-la).
+	@warning_ignore("integer_division")
+	var turn := _tick / FORCE_SLICES
 	for i in range(fslot, count, FORCE_SLICES):
-		_apply_wind(free[i], hold)
+		var p := free[i]
+		var body := p.body
+		if not is_instance_valid(body):
+			continue
+		var visit := turn + i
+		if body.sleeping:
+			if (visit & 3) == 0:
+				_apply_wind(p, hold, i)
+		elif not p.fragment:
+			_apply_wind(p, hold, i)
+		elif (visit & 1) == 0:
+			_apply_wind(p, hold * 2.0, i)
 
 	if _tick % 30 == 0:
 		_housekeeping()
+	var ms := (Time.get_ticks_usec() - t0) / 1000.0
+	script_ms_sum += ms
+	script_ms_max = maxf(script_ms_max, ms)
+	script_ticks += 1
 
 
 ## Antes de o telhado falhar a cobertura já vai embora: telhas soltas a partir de
@@ -142,9 +226,67 @@ func _shed_covering(s: Structure) -> void:
 	shed_events += 1
 
 
+## Galhos e folhas saem antes de a árvore cair: os pequenos a partir de 26,8 m/s, os
+## grandes de 33,1 m/s (escala EF, árvores, graus de dano 1 e 2). Saem como partícula.
+func _shed_branches(s: Structure) -> void:
+	if bursts == null or s.last_speed < Fracture.BRANCH_SMALL_WIND:
+		return
+	var p := s.pieces[0]
+	if not p.attached:
+		return
+	var chance := clampf((s.last_speed - Fracture.BRANCH_SMALL_WIND) / 25.0, 0.0, 1.0) * 0.4
+	if randf() > chance:
+		return
+	var crown := s.center + Vector3(randf_range(-1.0, 1.0), randf_range(-1.0, 1.0), randf_range(-1.0, 1.0)) * p.half.x
+	bursts.emit(crown, s.last_wind * 0.5, p.color, 3 + int(chance * 10.0), p.half.x * 0.6)
+	if s.last_speed >= Fracture.BRANCH_LARGE_WIND:
+		# galhos grandes: lascas escuras, da cor da casca
+		bursts.emit(crown, s.last_wind * 0.35, Color(0.24, 0.18, 0.13), 2 + int(chance * 6.0), p.half.x * 0.4)
+	shed_events += 1
+
+
+## Cacos claros de cada janela que acabou de estilhaçar.
+func _glass_bursts(s: Structure) -> void:
+	for p in s.shattered:
+		glass_broken += 1
+		if bursts != null:
+			for window in p.windows:
+				if is_instance_valid(window):
+					# a maior parte dos cacos cai ali mesmo; o vento leva o resto
+					bursts.emit(window.global_position, s.last_wind * 0.25, GLASS_COLOR, 10, 0.35)
+		if log_events:
+			print("VIDRO %s em %s com %.1f m/s" % [s.name, _where(p.position()), s.last_speed])
+	s.shattered.clear()
+
+
+## Peças que a estrutura acabou de soltar: viram detrito e a caixa de obstáculo é refeita.
+func _release_all(s: Structure, released: Array[Piece]) -> void:
+	for p in released:
+		# o vidro não sobrevive à queda do painel
+		s.break_glass(p)
+		_on_released(p)
+	if not s.shattered.is_empty():
+		_glass_bursts(s)
+	obstacles.set_boxes(s.id, s.obstacle_boxes())
+
+
+static func _where(v: Vector3) -> String:
+	return "(%.0f, %.1f, %.0f)" % [v.x, v.y, v.z]
+
+
 func _on_released(p: Piece) -> void:
 	released_total += 1
 	free.append(p)
+	if p.kind == Piece.Kind.TREE:
+		# tronco × raiz: decidido na criação da árvore pelo critério do ForestGALES
+		var snap: bool = p.tree.get("snap", false)
+		if snap:
+			Fracture.snap_tree(p)
+			trees_snapped += 1
+			if log_events:
+				print("ÁRVORE partida em %s com %.1f m/s (corte a %.1f m)" % [_where(p.position()), p.peak_wind, float(p.tree.cut)])
+		else:
+			trees_uprooted += 1
 	var where := p.position()
 	var wind := probe.wind_at(where + Vector3(0.0, 2.0, 0.0))
 	if first_release_wind <= 0.0:
@@ -152,6 +294,9 @@ func _on_released(p: Piece) -> void:
 	# sai com um quinto do vento: a ligação cede num estalo, não do repouso
 	p.body.linear_velocity = wind * 0.2 + Vector3(0.0, 1.5, 0.0)
 	p.body.angular_velocity = Vector3(randf_range(-2.0, 2.0), randf_range(-1.0, 1.0), randf_range(-2.0, 2.0))
+	p.last_vel = p.body.linear_velocity
+	p.last_tick = _tick
+	p.release_tick = _tick
 	var size := p.area
 	if bursts != null:
 		bursts.emit(where, wind * 0.5, p.color, clampi(int(size * 3.0), 4, 28), sqrt(size) * 0.6)
@@ -161,11 +306,13 @@ func _on_released(p: Piece) -> void:
 
 
 ## Força do vento numa peça solta: pressão normal em cada par de faces da caixa.
-func _apply_wind(p: Piece, hold: float) -> void:
+func _apply_wind(p: Piece, hold: float, index: int = -1) -> void:
 	var body := p.body
-	if not is_instance_valid(body):
+	if not is_instance_valid(body) or body.is_queued_for_deletion():
 		return
 	var pos := body.global_position
+	if not body.sleeping and _impact(p, body, pos, index):
+		return
 	var half := p.half
 	var span := maxf(half.x, maxf(half.y, half.z))
 	# O vento que conta é o da parte exposta da peça, nunca abaixo de 1 m: uma tábua
@@ -256,6 +403,17 @@ func _apply_wind(p: Piece, hold: float) -> void:
 		var plan := 4.0 * (absf(basis.x.y) * half.y * half.z + absf(basis.y.y) * half.x * half.z + absf(basis.z.y) * half.x * half.y)
 		var horizontal := Vector2(rel.x, rel.z).length_squared()
 		force.y += 0.5 * RHO * GROUND_LIFT * plan * horizontal
+		# Zona morta: peça deitada, parada, com vento que não vence o atrito (0,7; aqui
+		# 0,5 de folga) nem o peso. O atrito estático a seguraria de qualquer jeito, então
+		# a força é zerada e o corpo pode dormir em vez de ficar tremendo no chão.
+		var flat := 4.0 * maxf(half.x * half.y, maxf(half.y * half.z, half.z * half.x))
+		if plan > 0.8 * flat and body.linear_velocity.length_squared() < REST_SPEED * REST_SPEED:
+			var weight := p.mass * SimConfig.GRAVITY
+			if force.y < 0.6 * weight and Vector2(force.x, force.z).length() < 0.5 * (weight - maxf(force.y, 0.0)):
+				if body.constant_force != Vector3.ZERO:
+					body.constant_force = Vector3.ZERO
+					body.constant_torque = Vector3.ZERO
+				return
 
 	if debug:
 		var ratio := force.length() / (p.mass * 9.81)
@@ -270,15 +428,164 @@ func _apply_wind(p: Piece, hold: float) -> void:
 	p.peak_wind = maxf(p.peak_wind, sqrt(speed2))
 
 
+## Acha o impacto: a variação de velocidade desde a última atualização que a força do
+## vento e a gravidade não explicam veio de um contato. Devolve true se a peça foi
+## trocada pelos pedaços (o corpo antigo não existe mais).
+func _impact(p: Piece, body: RigidBody3D, pos: Vector3, index: int) -> bool:
+	var vel := body.linear_velocity
+	var before := p.last_vel
+	var ticks := _tick - p.last_tick
+	p.last_vel = vel
+	var known := p.last_tick >= 0 and ticks > 0 and ticks <= FORCE_SLICES * 3
+	p.last_tick = _tick
+	if not known or _tick - p.release_tick < RELEASE_GRACE:
+		return false
+	if p.break_pending > 0.0 and enable_breaks and index >= 0:
+		# bateu num tick em que a cota de quebras já tinha sido usada: quebra agora
+		return _shatter(p, pos, vel, p.break_pending, index)
+	if (vel - before).length_squared() < Fracture.MISSILE_MIN_DV * Fracture.MISSILE_MIN_DV:
+		return false
+	var push := Fracture.contact_impulse(vel, before, body.constant_force, p.mass, ticks * _delta)
+	var dv := minf(push.length(), (vel - before).length())
+	if dv < Fracture.MISSILE_MIN_DV:
+		return false
+	if enable_missiles and Fracture.is_missile(before.length(), dv):
+		_missile(p, pos, before, push, dv, ticks * _delta)
+	if enable_breaks and p.breaks_left > 0 and Fracture.breaks(dv) and index >= 0:
+		return _shatter(p, pos, vel, dv, index)
+	return false
+
+
+## Troca a peça `free[index]` pelos seus pedaços, se o teto deixar.
+func _shatter(p: Piece, pos: Vector3, vel: Vector3, dv: float, index: int) -> bool:
+	if _break_budget <= 0:
+		p.break_pending = dv
+		return false
+	p.break_pending = 0.0
+	var want := Fracture.MAX_PARTS
+	var cap := fragment_cap()
+	if fragments.size() + want > cap:
+		_recycle(fragments.size() + want - cap)
+	if fragments.size() + want > cap or free.size() + want > MAX_FREE:
+		return false
+	var parts := Fracture.shatter(p, _rng)
+	if parts.is_empty():
+		p.breaks_left = 0
+		return false
+	_break_budget -= 1
+	breaks_total += 1
+	fragments_total += parts.size()
+	if p.fragment:
+		fragments.erase(p)
+	for part in parts:
+		part.last_tick = _tick
+		fragments.append(part)
+	free[index] = parts[0]
+	for k in range(1, parts.size()):
+		free.append(parts[k])
+	if bursts != null:
+		# lascas da cor da peça e da madeira crua de dentro
+		bursts.emit(pos, vel * 0.5, p.color, clampi(int(p.area * 2.0), 6, 20), sqrt(p.area) * 0.5)
+		bursts.emit(pos, vel * 0.5, Color(0.62, 0.5, 0.33), clampi(int(p.area * 1.5), 4, 14), sqrt(p.area) * 0.4)
+	if _puff_budget > 0 and pos.y < 4.0:
+		_puff_budget -= 1
+		sim.add_puff(pos, clampf(p.area * 0.04, 0.08, 0.4))
+	if log_events:
+		print("QUEBRA tipo=%d em %s dv=%.1f m/s -> %d pedaços (massa %.0f kg)" % [p.kind, _where(pos), dv, parts.size(), p.mass])
+	return true
+
+
+## Teto de pedaços vivos agora: a folga sob MAX_FREE depois das peças inteiras.
+func fragment_cap() -> int:
+	return clampi(MAX_FREE - FRAGMENT_RESERVE - (free.size() - fragments.size()), MIN_FRAGMENTS, MAX_FRAGMENTS)
+
+
+## Libera até `count` pedaços, dos mais antigos para os mais novos, entre os que já
+## estão parados (dormindo ou quase) há tempo suficiente.
+func _recycle(count: int) -> void:
+	var i := 0
+	while count > 0 and i < fragments.size():
+		var f := fragments[i]
+		var body := f.body
+		if not is_instance_valid(body) or body.is_queued_for_deletion():
+			fragments.remove_at(i)
+			continue
+		if f.free_time >= RECYCLE_AGE and (body.sleeping or body.linear_velocity.length_squared() < RECYCLE_SPEED * RECYCLE_SPEED):
+			body.queue_free()
+			fragments.remove_at(i)
+			recycled_total += 1
+			count -= 1
+		else:
+			i += 1
+
+
+## Míssil de vento: o detrito `p` vinha a `before` e perdeu `dv` num contato. Se o que
+## ele tocou é uma peça presa, ela perde resistência na proporção da energia do choque
+## (Fracture.missile_damage) e o vidro dela estilhaça. Só roda quando há impacto, então
+## a procura (estruturas pela caixa, depois peças pela caixa) custa quase nada.
+func _missile(p: Piece, pos: Vector3, before: Vector3, push: Vector3, dv: float, dt: float) -> void:
+	# a caixa do detrito, com folga, esticada para trás pelo último trecho percorrido
+	# (o choque foi em algum ponto dele)
+	var box := Structure._world_box(p).grow(0.35)
+	var back := pos - before * dt
+	box = box.merge(AABB(back - box.size * 0.5, box.size))
+	var target: Piece = null
+	var target_s: Structure = null
+	var best := 1.0e9
+	for s in structures:
+		if s.done or not s.bounds.intersects(box):
+			continue
+		for q in s.pieces:
+			if not q.attached or not Fracture.missile_target(q.kind):
+				continue
+			var qbox := Structure._world_box(q)
+			if not qbox.intersects(box):
+				continue
+			# o ponto do alvo mais perto do detrito tem de estar do lado de onde veio o tranco
+			var nearest := pos.clamp(qbox.position, qbox.end)
+			if not Fracture.hits_target(push, nearest - pos):
+				continue
+			var d := nearest.distance_squared_to(pos)
+			if d < best:
+				best = d
+				target = q
+				target_s = s
+	if target == null:
+		return
+	missile_hits += 1
+	var speed := before.length()
+	target_s.last_wind = before
+	target_s.break_glass(target)
+	var damage := Fracture.missile_damage(p.mass, dv, target.strength, speed)
+	var released := target_s.hit(target, damage)
+	if log_events:
+		print("MÍSSIL %.0f kg a %.1f m/s (dv %.1f, %.1f kJ) em %s tipo=%d de %s: dano %.0f%%, resta %.0f%%%s" % [
+			p.mass, speed, dv, Fracture.impact_energy(p.mass, dv, speed) / 1000.0, _where(pos), target.kind, target_s.name,
+			damage * 100.0, target.health * 100.0, " -> soltou %d" % released.size() if not released.is_empty() else ""])
+	if bursts != null:
+		bursts.emit(pos, before * 0.2, target.color, clampi(int(damage * 20.0), 3, 16), 0.5)
+	if not released.is_empty():
+		missile_releases += released.size()
+		_release_all(target_s, released)
+	elif not target_s.shattered.is_empty():
+		_glass_bursts(target_s)
+
+
 func _housekeeping() -> void:
 	airborne = 0
 	fastest = 0.0
 	highest = 0.0
+	asleep = 0
+	# acima do teto, os primeiros a sair são os pedaços parados mais antigos
+	if free.size() > MAX_FREE:
+		_recycle(free.size() - MAX_FREE)
 	var kept: Array[Piece] = []
 	for p in free:
 		var body := p.body
-		if not is_instance_valid(body):
+		if not is_instance_valid(body) or body.is_queued_for_deletion():
 			continue
+		if body.sleeping:
+			asleep += 1
 		var pos := body.global_position
 		if pos.y < -10.0 or Vector2(pos.x, pos.z).length() > KILL_RADIUS or pos.y > 900.0:
 			body.queue_free()
@@ -288,6 +595,8 @@ func _housekeeping() -> void:
 			airborne += 1
 			highest = maxf(highest, pos.y)
 		fastest = maxf(fastest, body.linear_velocity.length())
+		if log_events and _tick % 120 == 0 and p.kind == Piece.Kind.TREE and not p.tree.is_empty() and p.tree.snap:
+			print("COPA da árvore partida em %s a %.1f m/s" % [_where(pos), body.linear_velocity.length()])
 		kept.append(p)
 	# muita peça solta: tira as paradas mais antigas
 	if kept.size() > MAX_FREE:
@@ -302,6 +611,11 @@ func _housekeeping() -> void:
 			else:
 				i += 1
 	free = kept
+	var alive: Array[Piece] = []
+	for f in fragments:
+		if is_instance_valid(f.body) and not f.body.is_queued_for_deletion():
+			alive.append(f)
+	fragments = alive
 
 	# vento máximo a 3 m do chão em volta do núcleo (o que a escala EF mede)
 	if model.mode == 0:
@@ -328,5 +642,11 @@ func stats_line() -> String:
 	if debug:
 		print("DEBRIS maior força: ", dbg_text)
 		dbg_ratio = 0.0
-	return "estruturas=%d peças soltas=%d (total %d) no ar=%d mais rápida=%.1f m/s mais alta=%.0f m · dano %.0f%% · vento a 3 m %.1f m/s · 1ª falha com %.1f m/s" % [
-		structures.size(), free.size(), released_total, airborne, fastest, highest, damage_fraction() * 100.0, peak_ground_wind, first_release_wind]
+	var script_avg := script_ms_sum / maxf(script_ticks, 1.0)
+	var script_peak := script_ms_max
+	script_ms_sum = 0.0
+	script_ms_max = 0.0
+	script_ticks = 0
+	return "estruturas=%d peças soltas=%d (total %d, dormindo %d) no ar=%d mais rápida=%.1f m/s mais alta=%.0f m · dano %.0f%% · vento a 3 m %.1f m/s · 1ª falha com %.1f m/s · quebras=%d pedaços=%d (reciclados %d) míssil=%d (soltou %d) vidros=%d árvores partidas=%d desenraizadas=%d · script %.1f ms (pico %.1f)" % [
+		structures.size(), free.size(), released_total, asleep, airborne, fastest, highest, damage_fraction() * 100.0, peak_ground_wind, first_release_wind,
+		breaks_total, fragments.size(), recycled_total, missile_hits, missile_releases, glass_broken, trees_snapped, trees_uprooted, script_avg, script_peak]

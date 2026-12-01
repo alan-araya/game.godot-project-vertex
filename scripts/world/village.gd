@@ -20,6 +20,7 @@ const V_SHED := 40.0      # galpão leve / casa móvel (tomba a 44, destruída a
 const V_FENCE := 34.0     # cerca de madeira (estimativa: 30 a 38)
 const V_TREE := 43.0      # árvore: desenraiza a 39-42, tronco parte a 46-49
 const V_POLE := 53.0      # poste de madeira (esperado 53)
+const V_GLASS := 43.0     # FR12 DOD 3: vidros de portas e janelas quebrados (esperado 42,9; 35,3 a 51,0)
 
 ## Massa por área (kg/m²): parede de estrutura leve de madeira com revestimento e
 ## telhado de compensado com telha asfáltica.
@@ -66,9 +67,12 @@ var _footprints: Array[Rect2] = []
 var _vis := RandomNumberGenerator.new()
 ## As árvores têm o seu: mexer nos enfeites das casas não troca as espécies de lugar.
 var _tree_vis := RandomNumberGenerator.new()
+## Sorteios da fase 3 (vento de quebra de cada vidro, esbeltez e raiz de cada árvore):
+## gerador próprio, para não mexer no traçado nem na aparência das fases 1 e 2.
+var _fx := RandomNumberGenerator.new()
 var _leaf_material: ShaderMaterial
 var _bark_material: ShaderMaterial
-var counts := {"casas": 0, "arvores": 0, "cercas": 0, "carros": 0, "postes": 0, "objetos": 0, "pecas": 0}
+var counts := {"casas": 0, "arvores": 0, "cercas": 0, "carros": 0, "postes": 0, "objetos": 0, "pecas": 0, "troncos": 0}
 
 
 func build(p_manager: DebrisManager, p_detail: int, p_seed: int) -> void:
@@ -78,8 +82,8 @@ func build(p_manager: DebrisManager, p_detail: int, p_seed: int) -> void:
 	_rng.seed = p_seed
 	_vis.seed = p_seed * 7919 + 13
 	_tree_vis.seed = p_seed * 104729 + 71
-	_cube = BoxMesh.new()
-	_cube.size = Vector3.ONE
+	_fx.seed = p_seed * 15485863 + 29
+	_cube = Piece.unit_cube()
 	_footprints.clear()
 	for key: String in counts:
 		counts[key] = 0
@@ -108,8 +112,8 @@ func build(p_manager: DebrisManager, p_detail: int, p_seed: int) -> void:
 	_trees()
 	_props()
 
-	print("Vilarejo: %d casas, %d árvores, %d trechos de cerca, %d carros, %d postes, %d objetos soltos · %d peças em %d estruturas (detalhe %d, semente %d)" % [
-		counts.casas, counts.arvores, counts.cercas, counts.carros, counts.postes, counts.objetos, counts.pecas, manager.structures.size(), detail, seed_value])
+	print("Vilarejo: %d casas, %d árvores (%d partem no tronco), %d trechos de cerca, %d carros, %d postes, %d objetos soltos · %d peças em %d estruturas (detalhe %d, semente %d)" % [
+		counts.casas, counts.arvores, counts.troncos, counts.cercas, counts.carros, counts.postes, counts.objetos, counts.pecas, manager.structures.size(), detail, seed_value])
 
 
 ## Refaz o vilarejo do zero (tecla R).
@@ -183,6 +187,14 @@ func _continue_pattern(piece: Piece, seed_value_side: float, offset: Vector3) ->
 	var mesh := piece.body.get_child(1) as MeshInstance3D
 	mesh.set_instance_shader_parameter(&"piece_seed", seed_value_side)
 	mesh.set_instance_shader_parameter(&"piece_offset", offset)
+
+
+## Marca um enfeite como janela de vidro da peça: estilhaça com o vento (cada peça
+## sorteia o seu limiar, ±10% em volta de V_GLASS) ou com o impacto de um detrito.
+func _glaze(piece: Piece, window: MeshInstance3D) -> void:
+	piece.windows.append(window)
+	if piece.glass_v <= 0.0:
+		piece.glass_v = V_GLASS * _fx.randf_range(0.9, 1.1)
 
 
 static func _at(x: float, y: float, z: float) -> Transform3D:
@@ -302,7 +314,7 @@ func _house(pos: Vector3, yaw: float) -> void:
 				_porch(piece.body, slab, local.origin.x, H, D, face, trim, roof_mat, concrete)
 			elif pw > 1.6 and (side.front or _vis.randf() < 0.8):
 				var ww := minf(1.3, pw * 0.5)
-				_decor_mat(piece.body, _at(0.0, 0.15, face + 0.025), Vector3(ww + 0.17, 1.42, 0.07), window_mat)
+				_glaze(piece, _decor_mat(piece.body, _at(0.0, 0.15, face + 0.025), Vector3(ww + 0.17, 1.42, 0.07), window_mat))
 				# peitoril
 				_decor(piece.body, _at(0.0, 0.15 - 0.735, face + 0.06), Vector3(ww + 0.33, 0.05, 0.14), trim, 0.7)
 				if shutters and pw > ww + 1.0:
@@ -339,7 +351,7 @@ func _house(pos: Vector3, yaw: float) -> void:
 		body.add_child(mesh)
 		_seed_meshes(body)
 		# janelinha do sótão
-		_decor_mat(body, _at(0.0, -rise * 0.12, T * 0.5 + 0.02), Vector3(0.62, minf(0.72, rise * 0.4), 0.06), window_mat)
+		var attic := _decor_mat(body, _at(0.0, -rise * 0.12, T * 0.5 + 0.02), Vector3(0.62, minf(0.72, rise * 0.4), 0.06), window_mat)
 		var shape := CollisionShape3D.new()
 		var hull := ConvexPolygonShape3D.new()
 		hull.points = PackedVector3Array([
@@ -354,6 +366,11 @@ func _house(pos: Vector3, yaw: float) -> void:
 		piece.area = D * rise * 0.5
 		piece.v_fail = _vary(V_GABLE) * quality
 		piece.color = wall_color
+		# para a quebra: a malha é um prisma de base D e altura `rise`, em metros
+		piece.skin = mesh
+		piece.extent = Vector3(D, rise, T)
+		piece.prism = true
+		_glaze(piece, attic)
 		counts.pecas += 1
 		s.add(piece)
 
@@ -477,7 +494,7 @@ func _shed(pos: Vector3, yaw: float, size: Vector3, trailer: bool = false) -> vo
 		_decor_mat(piece.body, _at(-size.x * 0.22, -size.y * 0.5 + 1.1, size.z * 0.5 + 0.025), Vector3(1.0, 2.1, 0.07),
 			_shader_mat(SH_OPENING, {"trim_color": trim, "leaf_color": Color(0.8, 0.8, 0.78), "door": true}))
 		for wx: float in [-0.4, 0.08, 0.34]:
-			_decor_mat(piece.body, _at(size.x * wx, 0.25, size.z * 0.5 + 0.025), Vector3(1.2, 1.0, 0.07), _shader_mat(SH_OPENING, {"trim_color": trim}))
+			_glaze(piece, _decor_mat(piece.body, _at(size.x * wx, 0.25, size.z * 0.5 + 0.025), Vector3(1.2, 1.0, 0.07), _shader_mat(SH_OPENING, {"trim_color": trim})))
 	else:
 		# porta dupla de celeiro
 		_decor_mat(piece.body, _at(0.0, -size.y * 0.5 + 1.1, size.z * 0.5 + 0.03), Vector3(1.9, 2.2, 0.06),
@@ -648,7 +665,8 @@ func _trees() -> void:
 
 ## Árvore: tronco, galhos e copa num corpo só, preso ao chão pela raiz. A malha vem do
 ## TreeBuilder (um punhado por espécie, reusado) e balança no shader lendo o vento da
-## simulação; quando a carga passa do limite, a árvore desenraiza inteira.
+## simulação; quando a carga passa do limite, a árvore desenraiza inteira ou parte no
+## tronco (o toco fica), conforme o critério do ForestGALES (Fracture.tree_mode).
 ##
 ## A física é a da fase 1: mesmas formas de colisão (caixa do tronco + esfera da copa),
 ## mesmas fórmulas de massa, área, `v_fail` e ponto de referência. Só o arbusto é novo:
@@ -699,7 +717,8 @@ func _tree(pos: Vector3) -> void:
 		_bark_material.shader = SH_BARK
 
 	var tree := MeshInstance3D.new()
-	tree.mesh = TreeBuilder.mesh(species, _tree_vis.randi() % TreeBuilder.VARIANTS)
+	var variant := _tree_vis.randi() % TreeBuilder.VARIANTS
+	tree.mesh = TreeBuilder.mesh(species, variant)
 	tree.set_surface_override_material(0, _bark_material)
 	tree.set_surface_override_material(1, _leaf_material)
 	tree.set_instance_shader_parameter(&"leaf_tint", leaf)
@@ -735,6 +754,19 @@ func _tree(pos: Vector3) -> void:
 	piece.v_fail = _vary(V_TREE) * _rng.randf_range(0.9, 1.15)
 	piece.ground_w = 1.0
 	piece.color = leaf
+	# tronco × raiz: momento de quebra do tronco contra o de tombamento da raiz
+	var mode := Fracture.tree_mode(species, h, _fx.randf(), _fx.randf())
+	var cut := h * _fx.randf_range(Fracture.SNAP_HEIGHT_MIN, Fracture.SNAP_HEIGHT_MAX)
+	piece.tree = {"snap": mode.snap, "cut": cut, "species": species, "variant": variant, "mesh": tree,
+		"trunk_shape": trunk_shape, "trunk_r": trunk_r, "trunk_h": trunk_h, "com": com, "h": h}
+	if mode.snap:
+		counts.troncos += 1
+		# a malha do toco e o material ficam prontos agora: nada de engasgo na hora da quebra
+		TreeBuilder.stump_mesh(species, variant)
+		Fracture.raw_wood_material()
+		Fracture.splinter_mesh()
+		if manager.log_events:
+			print("ÁRVORE que parte: espécie %d em (%.0f, %.0f), altura %.1f m, d = %.0f cm, falha a %.1f m/s" % [species, pos.x, pos.z, h, float(mode.dbh) * 100.0, piece.v_fail])
 	counts.pecas += 1
 	var s := Structure.new()
 	s.name = "Arvore"

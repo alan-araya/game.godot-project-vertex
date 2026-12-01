@@ -14,6 +14,7 @@ Unidades SI em todo o projeto. Ar: $\rho = 1{,}2$ kg/m³, $g = 9{,}81$ m/s².
 | Funil visível | Condensação onde a queda de pressão iguala a pressão hidrostática até a base da nuvem | `dens_sources.comp`, `volume_march.comp` |
 | Dano | Carga de vento no estilo de norma, resistência calibrada pela escala EF, falha progressiva em grafo | `aero.gd`, `structure.gd` |
 | Detritos | Corpos rígidos com força normal por face, autorrotação, Magnus, decolagem; partículas com arrasto | `debris_manager.gd`, `debris.gdshader` |
+| Destruição fina | Peça solta quebra ao bater, árvore parte no tronco, detrito danifica o que está preso, vidro estilhaça | `fracture.gd`, `debris_manager.gd`, `structure.gd` |
 
 O simulador é um **híbrido**: o vórtice vem de um modelo analítico e o solver da GPU acrescenta o que
 o modelo não tem (obstáculos, esteiras, turbulência, advecção das nuvens). Um solver puro, em 256 m de
@@ -255,13 +256,160 @@ $$\frac{d\vec{v}}{dt} = \frac{\vec{u}_{vento} - \vec{v}}{\tau} - g\,\hat{y} \qqu
 
 com velocidade terminal $w_t$ de 1,5 a 12 m/s. Amostram a mesma textura de velocidade que o solver grava.
 
-## 6. O que ainda não é físico
+## 6. Destruição fina
+
+O que acontece com a peça **depois** que ela se solta, e três coisas que acontecem antes: o vidro, os
+galhos e o impacto de detrito. As regras são funções puras em `scripts/world/fracture.gd`; quem as
+aplica é o `DebrisManager`. **Testes**: `_test_fracture`, `_test_tree`, `_test_glass`, `_test_missile`.
+
+### 6.1 Como o impacto é achado
+
+Não há sinal de contato nem script por corpo. A cada atualização do rodízio (20 Hz; 10 Hz nos pedaços)
+a velocidade da peça solta é comparada com a da atualização anterior. O que a força do vento e a
+gravidade não explicam é o impulso dos contatos por unidade de massa:
+
+$$\vec{j} = \vec{v}_1 - \vec{v}_0 - \left(\frac{\vec{F}_{vento}}{m} + \vec{g}\right)\Delta t \qquad \Delta v_{imp} = \min\left(|\vec{j}|,\ |\vec{v}_1 - \vec{v}_0|\right)$$
+
+O mínimo com a mudança real de velocidade tira a peça **prensada** pelo vento contra uma parede (o
+contato devolve a força inteira, $|\vec{j}|$ é grande, mas nada bateu). Nos primeiros 0,5 s depois de
+se soltar a peça não conta: ela nasce encaixada nas vizinhas e o motor de física a expulsa com um
+tranco que não é batida. Custo medido: nenhum além do rodízio que já existia. Ligar `contact_monitor`
+em todas as peças soltas (sem nem tratar o sinal) deu a mesma física dentro do ruído das medições
+(±0,5 ms no EF5); ficou a comparação de velocidades porque já entrega o $\Delta v$ e não cria sinal por corpo.
+
+### 6.2 Peça solta que quebra ao bater
+
+Uma viga guarda, na ruptura por flexão, a energia elástica $U = \mathrm{MOR}^2\,V / (18E)$ (biapoiada,
+carga no meio). Igualando à energia cinética $\tfrac12\rho V v^2$ sai uma velocidade que **não depende
+do tamanho da peça**:
+
+$$v_c = \frac{\mathrm{MOR}}{3\sqrt{E\,\rho}} = 5{,}96\ \mathrm{m/s} \qquad\qquad v_{quebra} = \frac{v_c}{\sqrt{\eta}} = 8{,}4\ \mathrm{m/s}$$
+
+com MOR = 40 MPa, $E$ = 10 GPa, $\rho$ = 500 kg/m³ e $\eta$ = 0,5 (a fração da energia do choque que
+vira flexão da peça; o resto vai para o giro, para o outro corpo e para o amassamento local). São
+8,4 m/s de variação brusca: cair deitada de 3,6 m. A peça quebra se $\Delta v_{imp} \ge v_{quebra}$.
+
+| Peça | Vira | Regra do corte |
+|---|---|---|
+| Painel de parede, parede interna, cerca | 3 a 6 tábuas em pé | cortes verticais desiguais (±30%), ~0,7 m cada |
+| Painel de telhado | 3 a 6 placas | cortes no lado maior |
+| Empena | 3 a 6 tábuas em pé | cada uma com a altura do triângulo no seu meio |
+| Galpão, trailer | 5 placas (4 paredes e a cobertura) | cada placa ainda quebra uma vez, em tábuas |
+| Tábua, placa de painel | não quebra mais | último nível |
+
+Os pedaços herdam posição, a velocidade do ponto do painel onde estavam ($\vec{v} + \vec\omega\times\vec{r}$,
+mais um estalo de até 1,2 m/s para fora), cor, material e o padrão do shader (mesma semente, com o
+deslocamento somado: a tábua continua a ripa do painel). **A massa se conserva**: cada pedaço leva a
+fração da área que ocupa, e as frações somam 1. Voam com a mesma aerodinâmica das outras peças soltas.
+Saem lascas (partículas na cor da peça e na da madeira crua) e uma baforada de pó junto ao chão.
+
+Tetos: até 320 pedaços vivos (os mais antigos, parados há mais de 3 s, são reciclados), uma quebra por
+tick de física (a que não coube fica para a próxima atualização da peça) e o teto de 900 peças soltas:
+os pedaços só usam a folga que as peças inteiras deixam sob ele, menos uma reserva de 200 (no EF5, com
+o vilarejo quase todo no chão, o teto de pedaços cai para 80).
+Os pedaços não colidem com os outros detritos, só com o chão e com o que está preso: é uma
+simplificação de custo (com as tábuas batendo umas nas outras a física do EF3 ia a 9 a 12 ms; assim fica em 6 a 8).
+
+### 6.3 Árvore: tronco ou raiz
+
+Critério do ForestGALES / HWIND: a árvore falha pelo menor dos dois momentos resistentes.
+
+$$M_{quebra} = \frac{\pi}{32}\,f_{nó}\,\mathrm{MOR}\,d^3 \qquad\qquad M_{tomba} = C_{reg}\cdot SW \qquad\qquad SW = \rho_{verde}\,f_{forma}\,\frac{\pi}{4}d^2 h$$
+
+Como $M_{quebra} \propto d^3$ e $M_{tomba} \propto d^2 h$, a razão vai com $d/h$: **árvore esguia parte,
+árvore atarracada desenraiza**, e o solo ($C_{reg}$) desempata. Cada árvore sorteia a esbeltez (0,85 a
+1,2 da espécie) e o $C_{reg}$ (110 a 180 N·m/kg). O vento de falha continua o calibrado pela escala EF
+(seção 4.2): o critério só escolhe **como** ela falha.
+
+| Espécie | $h/d$ | MOR verde | Resultado no vilarejo |
+|---|---|---|---|
+| Carvalho | 40 | 55 MPa | desenraiza sempre |
+| Álamo | 60 | 35 MPa | parte em cerca de metade dos casos |
+| Conífera | 52 | 38 MPa | parte só as mais esguias em solo firme |
+| Arbusto | 25 | 50 MPa | desenraiza sempre |
+
+No vilarejo padrão 7 das 46 árvores partem (15%). A escala EF põe o tronco partido ~7 m/s acima do
+desenraizamento, com ±20% de faixa nos dois: algo como 1 árvore em 7 parte antes de tombar, o que bate.
+
+A árvore que parte deixa o **toco** (corpo estático, de 12 a 20% da altura) e o corpo solto passa a ser
+a copa com o resto do tronco; a massa do toco sai da massa do corpo. Antes disso, **galhos** saem como
+partículas: folhas e raminhos a partir de 26,8 m/s, lascas de casca a partir de 33,1 m/s.
+
+O $d$ do critério é um diâmetro à altura do peito estimado pela esbeltez (12 a 25 cm), **não** o raio do
+tronco desenhado, que é mais grosso (o desenho exagera o tronco para ele aparecer de longe).
+
+### 6.4 Míssil de vento
+
+Detrito que chega a pelo menos 15,2 m/s e perde 3 m/s ou mais num contato é um míssil. Ele procura,
+por caixa, a peça presa que tocou (o impulso tem de apontar para longe dela: bater no chão ao lado de
+uma cerca não conta). A energia entregue é a da variação brusca, nunca mais que a que ele trazia:
+
+$$E = \tfrac12\,m\,\min(\Delta v_{imp},\,v_0)^2 \qquad\qquad \text{dano} = \frac{E}{E_{solta}} \qquad\qquad E_{solta} = 6{,}8\ \mathrm{kJ}\times\frac{\text{resistência da peça}}{24{,}2\ \mathrm{kN}}$$
+
+A peça perde essa fração da resistência (o campo `health`, que multiplica a capacidade do grafo de
+suporte) e se solta na hora se não sobrar nada, levando quem ela apoiava. A referência é o míssil do
+ensaio de abrigo de tornado (tábua 2×4 de 6,8 kg a 44,7 m/s = 6,8 kJ), tomado como a energia que solta
+o painel de parede nominal do vilarejo (2,7 × 2,8 m, 24,2 kN de resistência: um trabalho de
+resistência × 0,28 m). **É estimativa**: o ensaio mede perfuração, não a queda do painel.
+
+Exemplos: lixeira de 13 kg a 20 m/s tira 38% de um painel; tábua de furacão (4,1 kg a 15,2 m/s) tira
+7%; um painel de telhado de 200 kg a 16 m/s derruba. Árvores e postes não são alvo (simplificação).
+O vidro da peça atingida estilhaça com qualquer míssil.
+
+### 6.5 Vidro
+
+Cada peça com janela sorteia o vento em que o vidro estilhaça, 43 m/s ± 10% (FR12, grau de dano 3:
+esperado 42,9; de 35,3 a 51,0). Quando o vento de referência da casa passa dele, ou quando um míssil
+bate na peça, o vidro some (fica o vão escuro com cacos na moldura), saem cacos claros como partícula e
+**a casa passa a contar como aberta**: a pressão interna sobe de 0,18 para 0,55 (seção 4.1).
+
+Consequência: o telhado, calibrado para 53 m/s com a casa fechada, sai com
+$53\sqrt{1{,}18/1{,}55} = 46$ m/s. É a cadeia causal real (a janela estoura, o telhado sai), e 46 m/s é
+o limite de baixo do grau de dano 6 da escala EF (46,5). Mas a calibração da seção 4.2 já embutia casas
+de verdade, que também perdem os vidros: o dano agregado subiu (tabela abaixo).
+
+### 6.6 Limiares e efeito no dano
+
+| Regra | Limiar | Origem |
+|---|---|---|
+| Peça solta quebra | $\Delta v_{imp} \ge 8{,}4$ m/s | $\mathrm{MOR}/(3\sqrt{E\rho})/\sqrt{\eta}$; MOR e $\rho$ da pesquisa/02 e 03; $E$ de memória; $\eta$ = 0,5 **estimativa** |
+| Carência depois de soltar | 0,5 s | artefato do motor de física (ver 6.1) |
+| Míssil: velocidade mínima | 15,2 m/s | menor míssil normalizado (envoltória, Código da Flórida; pesquisa/03) |
+| Míssil: variação mínima | 3 m/s | **estimativa** (tira raspões) |
+| Míssil: energia que solta o painel nominal | 6,8 kJ | ensaio de abrigo, FEMA P-361 / ICC 500 (perfuração); uso como queda do painel é **estimativa** |
+| Vidro estilhaça | 43 m/s ± 10% | FR12 DOD 3 (42,9; 35,3–51,0) |
+| Galhos pequenos / grandes | 26,8 / 33,1 m/s | escala EF, árvores, DOD 1 e 2 |
+| Tronco × raiz | $M_{quebra} < M_{tomba}$ | ForestGALES (pesquisa/02); $C_{reg}$ 110–180 N·m/kg **não confirmado** |
+| $f_{nó}$, MOR verde por espécie | 0,85; 35 a 55 MPa | faixas da pesquisa/02; o do álamo é de memória |
+| Esbeltez $h/d$, $\rho_{verde}$ 850 kg/m³, $f_{forma}$ 0,5 | | **estimativa** |
+| Altura do corte | 12 a 20% da altura | **estimativa** |
+
+Dano agregado no vilarejo padrão (semente 7, preset `high`, 46 s, uma execução de cada; varia ±2 pontos
+de uma execução para outra):
+
+| Classe | Antes (fase 2) | Fase 3 | Peças soltas por míssil | Vidros quebrados |
+|---|---|---|---|---|
+| EF1 | 0% | 0% | 0 | 0 |
+| EF2 | 18% | 26 a 30% | 10 a 16 | ~70 |
+| EF3 | 57% | 65 a 68% | 26 a 46 | ~150 |
+| EF4 | 74% | 77 a 83% | 40 a 50 | ~167 |
+| EF5 | 88% | 96% | 35 a 45 | 178 (todos) |
+
+O míssil sozinho responde por 1 a 6 pontos (peças soltas por impacto ÷ 770 peças; no EF2, sem o míssil, o
+dano medido foi 22%); o resto da diferença é o vidro abrindo a casa. EF1 não muda: o vento de referência das casas não chega ao limiar do vidro.
+
+## 7. O que ainda não é físico
 
 - O vórtice é imposto; não há tempestade-mãe, flutuabilidade nem umidade resolvidas.
 - A turbulência é ruído sintético com espectro de Kolmogorov, não vem de uma cascata resolvida.
 - Detritos não devolvem quantidade de movimento ao ar (em tornados reais a carga de detritos reduz o
   vento junto ao chão em até metade: Lewellen et al. 2008).
-- Peças não quebram em pedaços menores ao bater.
+- A quebra é pré-definida (cortes retos em tábuas), não uma fratura calculada; o pedaço não quebra de
+  novo, não bate nos outros detritos e some quando o teto de pedaços enche.
+- O míssil de vento solta o painel inteiro: não há furo na parede nem dano em árvore, poste ou carro.
+- A copa da árvore partida voa longe como a árvore desenraizada (a caixa aerodinâmica da árvore é a
+  da fase 1: 12 kg/m², decola com ~15 m/s). Raramente fica caída ao lado do toco.
+- O vidro quebra por um limiar de vento por peça, sem distinguir barlavento de sotavento.
 - Chuva, granizo e a iluminação da tempestade são só cenário.
 
 ## Referências principais
@@ -275,6 +423,8 @@ com velocidade terminal $w_t$ de 1,5 a 12 m/s. Amostram a mesma textura de veloc
 - ASCE/SEI 7-10 e 7-16, *Minimum Design Loads for Buildings and Other Structures*.
 - Tachikawa (1983), *Trajectories of flat plates in uniform flow*; Holmes (2004); Lin, Holmes & Letchford (2007).
 - Schmidlin et al. (2002), veículos em túnel de vento; Haan et al. (2017).
+- Gardiner et al., *ForestGALES* / Peltola et al., *HWIND*: momentos críticos de quebra e tombamento de árvores.
+- FEMA P-361 e ICC 500: míssil de ensaio de abrigo (tábua 2×4 de 6,8 kg a 44,7 m/s).
 - Stam (1999), *Stable Fluids*; Fedkiw, Stam & Jensen (2001), *Visual Simulation of Smoke*.
 - Lewellen, Gong & Lewellen (2008), efeito da carga de detritos na dinâmica do tornado.
 

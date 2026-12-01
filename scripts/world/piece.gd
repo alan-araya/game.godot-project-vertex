@@ -11,6 +11,8 @@ enum Kind { WALL, ROOF, GABLE, CHIMNEY, INNER, TREE, FENCE, POLE, CAR, PROP, SHE
 const LAYER_GROUND := 1
 const LAYER_ATTACHED := 2
 const LAYER_DEBRIS := 4
+## pedaço de peça quebrada: bate no chão e no que está preso, mas não nos outros detritos
+const LAYER_FRAGMENT := 8
 
 var body: RigidBody3D
 var kind: Kind = Kind.PROP
@@ -43,6 +45,43 @@ var peak_wind := 0.0
 ## fase própria das rajadas de pequena escala que a peça sente
 var phase := randf() * 1000.0
 
+# ---- destruição fina (fase 3; regras em Fracture) ----
+## malha principal da peça: os pedaços herdam o material e o padrão dela
+var skin: MeshInstance3D
+## tamanho real da geometria (m), quando não é a caixa aerodinâmica (empena)
+var extent := Vector3.ZERO
+## a geometria é um prisma triangular (empena)
+var prism := false
+## níveis de quebra que restam (0 = não quebra ao bater)
+var breaks_left := 0
+## é um pedaço de outra peça
+var fragment := false
+## impacto (m/s) que ainda não virou quebra porque a cota do tick acabou (0 = nenhum)
+var break_pending := 0.0
+## fração da resistência que os impactos de detrito ainda não tiraram (1 = intacta)
+var health := 1.0
+## velocidade e tick da última atualização do rodízio (para achar o impacto)
+var last_vel := Vector3.ZERO
+var last_tick := -1
+## tick em que a peça se soltou da estrutura (as que já nascem soltas ficam com o padrão)
+var release_tick := -100000
+## janelas (enfeites) da peça, o vento que estilhaça o vidro (0 = sem janela) e o estado
+var windows: Array[MeshInstance3D] = []
+var glass_v := 0.0
+var glass_broken := false
+## dados da árvore para partir o tronco (ver Village._tree e Fracture.snap_tree)
+var tree: Dictionary = {}
+
+static var _unit_cube: BoxMesh
+
+
+## Cubo unitário compartilhado por todas as peças em caixa (o Godot instancia as iguais).
+static func unit_cube() -> BoxMesh:
+	if _unit_cube == null:
+		_unit_cube = BoxMesh.new()
+		_unit_cube.size = Vector3.ONE
+	return _unit_cube
+
 
 ## Corpo rígido em forma de caixa com malha de cubo (compartilhada) na escala certa.
 static func make_box(parent: Node3D, xform: Transform3D, size: Vector3, p_mass: float, material: Material, p_kind: Kind, cube: Mesh) -> Piece:
@@ -65,6 +104,8 @@ static func make_box(parent: Node3D, xform: Transform3D, size: Vector3, p_mass: 
 	parent.add_child(body)
 	body.global_transform = xform
 	piece.body = body
+	piece.skin = mesh
+	piece.extent = size
 	piece._configure()
 	return piece
 
@@ -98,6 +139,14 @@ func _configure() -> void:
 func set_free_layers() -> void:
 	body.collision_layer = LAYER_DEBRIS
 	body.collision_mask = LAYER_GROUND | LAYER_ATTACHED | LAYER_DEBRIS
+
+
+## Pedaço (tábua, placa): fora da colisão entre detritos. Centenas de tábuas batendo umas
+## nas outras eram o maior custo da física; no meio da nuvem de detritos não se nota.
+func set_fragment_layers() -> void:
+	fragment = true
+	body.collision_layer = LAYER_FRAGMENT
+	body.collision_mask = LAYER_GROUND | LAYER_ATTACHED
 
 
 ## Prende a peça: corpo congelado como estático, fora da simulação de física.

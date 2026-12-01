@@ -8,17 +8,27 @@ render_mode cull_back;
 #include "inc/tree_sway.gdshaderinc"
 
 instance uniform vec3 bark_tint : source_color, instance_index(0) = vec3(0.24, 0.18, 0.13);
+// Tronco partido: x = altura do corte (m, na malha nominal) · y = +1 desenha só o que
+// está acima (a copa que caiu), -1 só o que está abaixo (o toco), 0 a árvore inteira.
+// (os índices 1 e 2 são da folhagem: as duas superfícies dividem a tabela)
+instance uniform vec2 trunk_cut : instance_index(3) = vec2(0.0);
 
 varying vec2 v_vol;
 varying float v_height;
+varying float v_limb;   // 0 no tronco e nas raízes, sobe ao longo dos galhos
 
 void vertex() {
 	v_height = VERTEX.y;
+	v_limb = UV2.y;
 	v_vol = volume_shadow((MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz);
 	VERTEX += inverse(mat3(MODEL_MATRIX)) * tree_sway(MODEL_MATRIX, tree_wind(MODEL_MATRIX), UV2, COLOR);
 }
 
 void fragment() {
+	// (o toco é só tronco e raiz: galho baixo que nasce abaixo do corte some com a copa)
+	if ((v_height - trunk_cut.x) * trunk_cut.y < 0.0 || (trunk_cut.y < 0.0 && v_limb > 0.004)) {
+		discard;
+	}
 	// multiplicadores inteiros em x: o ruído é periódico e a volta fecha sem emenda
 	float ridge = texture(wind_noise, vec3(UV.x * 3.0, UV.y * 0.2, 0.3)).a;
 	float fine = texture(wind_noise, vec3(UV.x * 9.0, UV.y * 0.8, 0.7)).a;

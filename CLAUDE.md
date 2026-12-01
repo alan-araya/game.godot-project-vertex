@@ -24,7 +24,7 @@ de `scripts/main.gd`).
 
 - **Depois de criar ou renomear um `class_name`**: `godot --path . --headless --import` (refaz o cache de classes).
 - **Rodar**: `godot --path .` · tornado EF3 atravessando o vilarejo, preset `high`.
-- **Testes sem GPU** (modelo do vórtice, cargas de vento, falha progressiva; 45 verificações):
+- **Testes sem GPU** (modelo do vórtice, cargas de vento, falha progressiva, regras de quebra; 85 verificações):
   `godot --headless --path . --script tools/run_tests.gd` · sai com código 0 se passou.
   Não há como rodar um teste só: comente as chamadas em `_run()`.
 - **Autoteste da GPU** (solver contra o modelo analítico, tornado parado, sem vilarejo):
@@ -36,6 +36,12 @@ de `scripts/main.gd`).
   de GPU entre as marcas `wind:*` e a linha `WORLD` (peças soltas, no ar, dano, vento). `--diag` soma a
   divergência antes/depois da projeção (leitura síncrona: trava o frame, só para medir).
   `--debug-debris` imprime a peça com a maior força/peso. Mande para arquivo e leia o arquivo.
+  A linha `PERF` traz `physics` (o último frame) e `physics méd/pico` (o intervalo); a `WORLD` traz
+  quebras, pedaços vivos, impactos de míssil, vidros, árvores partidas e o custo do script do
+  `DebrisManager` por tick.
+- **Destruição fina**: `--debug-breaks` imprime cada quebra, míssil, vidro e árvore partida com a posição
+  (serve para apontar a câmera; **não meça desempenho com ele**, ver armadilha 22). `--no-breaks` e
+  `--no-missiles` desligam a quebra por impacto e o míssil de vento, para comparar.
 - Cena: `--ef=0..5`, `--hurricane=0..5`, `--still --at=x,z`, `--start=x,z --heading=graus`, `--detail=1|2`,
   `--seed=N`, `--cam=wide|street|chase|top|cinema|close|trees`, `--cam-at=x,y,z --cam-to=x,y,z` (câmera
   livre para conferir um detalhe), `--no-village`, `--no-volume`, `--no-particles`, `--time-scale=0.25`, `--hud=0`.
@@ -79,6 +85,17 @@ TornadoModel (CPU)  ──parâmetros──▶  WindSim (GPU, 60 passos/s)  ─�
 - **Peças soltas**. `DebrisManager` (um nó só, sem script por corpo) recalcula a força em rodízio (20 Hz)
   e a deixa em `constant_force`/`constant_torque`: pressão normal por par de faces da caixa, centro de
   pressão a barlavento (autorrotação), Magnus, sustentação de objeto no chão e rajadas abaixo da grade.
+- **Destruição fina (`scripts/world/fracture.gd`)**. As regras são funções puras em `Fracture` (os testes
+  as chamam direto); quem as aplica é o `DebrisManager`, sem sinal de contato nem script por corpo:
+  a cada atualização do rodízio ele compara a velocidade da peça solta com a da atualização anterior, e
+  o que a força do vento e a gravidade não explicam é o impulso de um contato (`Fracture.contact_dv`).
+  Daí saem a **quebra** (painel, empena, cerca e galpão viram tábuas e placas: `Fracture.shatter`, que
+  cria os corpos novos com o material e o padrão da peça de origem) e o **míssil de vento** (o detrito
+  rápido procura por caixa a peça presa em que bateu e tira `health` dela: `Structure.hit`). Pelo vento
+  saem o **vidro** (`Structure._glass_by_wind`: a janela é um enfeite com o uniform de instância
+  `glass_broken`, e a casa passa a `breached`) e a **árvore partida** (`Fracture.tree_mode` decide na
+  criação entre tronco e raiz; `Fracture.snap_tree` deixa um toco estático e corta o desenho da mesma
+  malha no shader da casca com `trunk_cut`).
 - **Desenho**. `WindVolumeEffect` é um `CompositorEffect` pós-transparente: raymarch em três trechos
   (caixa da simulação, funil analítico acima dela, camada de nuvem) → filtro temporal → composição no
   buffer HDR. Partículas (`debris.gdshader`) e materiais (`ground`, `tree`, `bark`) amostram `wind_vel`.
@@ -121,7 +138,8 @@ levantamento bruto (6 arquivos, com fontes e o que não foi confirmado). `docs/R
    ficar abaixo de 5% de `vmax/R`. Trocar por grade MAC é item do roadmap, não um bug a "consertar" de passagem.
 9. **Tudo é montado em código.** `scenes/main.tscn` só tem câmera, `WorldEnvironment` e `HUD`.
    Malha de caixa é um `BoxMesh` unitário compartilhado, escalado no `MeshInstance3D` (o Godot instancia).
-10. **Camadas de colisão**: 1 chão e fundações · 2 peça presa (congelada, `FREEZE_MODE_STATIC`) · 4 detrito.
+10. **Camadas de colisão**: 1 chão e fundações (e tocos) · 2 peça presa (congelada, `FREEZE_MODE_STATIC`) ·
+    4 detrito · 8 pedaço de peça quebrada (bate em 1 e 2, não nos outros detritos: ver armadilha 21).
 11. **Número novo de física entra com fonte.** Coeficiente ou limiar novo: comentário com a origem
     (ou "estimativa") e, se couber, uma verificação em `tools/run_tests.gd`.
 12. **GDScript não tem `%e`** em strings de formato, e `:=` não infere tipo de valor vindo de `Dictionary`
@@ -130,7 +148,8 @@ levantamento bruto (6 arquivos, com fontes e o que não foi confirmado). `docs/R
     gravado em `user://shader_debug/`; o caminho aparece no erro.
 14. **Aparência não consome `_rng`.** Em `village.gd`, `_rng` decide traçado, massas e ventos de falha;
     `_vis` e `_tree_vis` decidem espécie, enfeites e tons. Sorteio novo de aparência vai nos dois últimos,
-    senão o vilarejo inteiro (e o resultado dos testes de dano) muda de lugar.
+    senão o vilarejo inteiro (e o resultado dos testes de dano) muda de lugar. Os sorteios da fase 3
+    (vento de quebra de cada vidro, esbeltez e raiz de cada árvore) têm o seu gerador, `_fx`.
 15. **Um material por (shader, parâmetros)**, via `Village._shader_mat()`: nunca um por peça. O que varia
     por peça vai em uniform de instância (`piece_seed`, `piece_offset`, `slope_dir`, `leaf_tint`).
     Painéis da mesma parede dividem a semente e recebem o deslocamento (`_continue_pattern`): assim as
@@ -147,3 +166,22 @@ levantamento bruto (6 arquivos, com fontes e o que não foi confirmado). `docs/R
 19. **SSIL e SDFGI estão desligados de propósito** (custam ~12% e ~25% no `high`). O orçamento de
     imagem do chão é o que mais pesa: ele cobre a tela, então leitura de textura que só serve de perto
     ou só no asfalto fica atrás de um `if` em `ground.gdshader`.
+20. **Impacto não é o resíduo sozinho.** `Fracture.contact_dv` vale o menor entre a mudança real de
+    velocidade e o que sobra dela depois de tirar vento e gravidade. Só o resíduo acusava "impacto" numa
+    cerca prensada pelo vento contra uma parede (força de contato enorme, velocidade parada), e a peça
+    quebrava parada. E a peça recém-solta nasce encaixada nas vizinhas ainda presas: o Jolt a expulsa com
+    um tranco de ~10 m/s que não é batida, por isso os primeiros 0,5 s não contam (`RELEASE_GRACE`).
+21. **Tetos da quebra.** `MAX_FRAGMENTS` (até 320 pedaços vivos; os parados mais antigos são reciclados;
+    o teto real é `fragment_cap()`, a folga sob `MAX_FREE` menos 200), `BREAKS_PER_TICK` (1: a batida que
+    não coube fica em `Piece.break_pending`) e o `MAX_FREE` de sempre. Os pedaços ficam na camada 8, fora
+    da colisão entre detritos, são atualizados a 10 Hz, e quem dorme no chão a 5 Hz. Sem isso a física
+    do EF3 ia a 9–12 ms (base: 5–7). Peça deitada e parada com vento que não
+    vence o atrito tem a força zerada (zona morta em `_apply_wind`), senão nunca dorme.
+22. **`print` por evento custa caro.** Com `--debug-breaks` a física "sobe" de 5 para 10 a 18 ms e aparecem
+    picos de 50 a 150 ms: é o console, não o Jolt. Meça sempre sem ele.
+23. **O vidro mexe na calibração da escala EF.** Com a janela quebrada (43 m/s ±10%) a casa vira `breached`
+    e o telhado, calibrado para 53 m/s com a casa fechada, sai perto de 46. O dano agregado do EF2 ao EF5
+    subiu com a fase 3 (tabela em `docs/FISICA.md`, seção 6.6); EF1 segue em 0%. Mexeu em `V_GLASS`,
+    em `Fracture.MISSILE_*` ou na eficiência do impacto: rode os cinco EF e compare com a tabela.
+24. **O critério tronco × raiz usa um diâmetro à altura do peito próprio** (`h / esbeltez`), não o
+    `trunk_r` da colisão e do desenho, que é bem mais grosso. Com o raio do desenho nenhuma árvore partiria.

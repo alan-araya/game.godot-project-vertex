@@ -9,6 +9,9 @@ extends RefCounted
 ##  - carga > resistência: a peça se solta e as vizinhas perdem a ligação com ela
 ##    (ficam mais fracas: falha progressiva);
 ##  - peça que perdeu todo caminho até o chão cai junto.
+##
+## Fase 3: o vidro das janelas estilhaça antes de qualquer peça cair (a casa passa a
+## contar como aberta) e o impacto de detrito tira resistência da peça (`hit`).
 
 var id := 0
 var name := ""
@@ -28,6 +31,14 @@ var done := false
 ## vento de referência da última avaliação (m/s) e um ponto do telhado para soltar telhas
 var last_speed := 0.0
 var last_wind := Vector3.ZERO
+
+## caixa do mundo que envolve todas as peças (para achar o alvo de um detrito)
+var bounds := AABB()
+## menor vento que estilhaça um vidro ainda inteiro (1e9 = não há mais vidro)
+var glass_min := 1.0e9
+## peças cujo vidro acabou de quebrar: o DebrisManager esvazia e solta os cacos
+var shattered: Array[Piece] = []
+var is_tree := false
 
 var _roof_total := 0
 var _wall_total := 0
@@ -74,7 +85,13 @@ static func _world_box(p: Piece) -> AABB:
 func finalize() -> void:
 	attached_count = 0
 	weakest = 1.0e9
+	is_tree = pieces.size() == 1 and pieces[0].kind == Piece.Kind.TREE
 	for p in pieces:
+		p.breaks_left = Fracture.levels(p.kind)
+		var box := _world_box(p)
+		bounds = box if p.index == 0 else bounds.merge(box)
+		if p.glass_v > 0.0 and not p.glass_broken:
+			glass_min = minf(glass_min, p.glass_v)
 		p.total_w = p.ground_w
 		for w in p.bond_w:
 			p.total_w += w
@@ -109,6 +126,8 @@ func evaluate(probe: WindProbe) -> Array[Piece]:
 	var speed := wind.length()
 	last_speed = speed
 	last_wind = wind
+	if speed >= glass_min:
+		_glass_by_wind(speed)
 	if speed < weakest * 0.55:
 		return released
 	var dir := wind / maxf(speed, 0.001)
@@ -122,7 +141,7 @@ func evaluate(probe: WindProbe) -> Array[Piece]:
 		var normal := p.body.global_basis * p.normal_local
 		var facing := absf(normal.dot(dir))
 		var load := Aero.attached_load(p, speed, facing, breached, pdef, normal.y)
-		var capacity := p.strength * (p.remaining_w / maxf(p.total_w, 1.0e-6))
+		var capacity := p.strength * (p.remaining_w / maxf(p.total_w, 1.0e-6)) * p.health
 		# sem o telhado as paredes perdem o travamento do topo
 		if roofless and p.kind == Piece.Kind.WALL:
 			capacity *= 0.85
@@ -132,6 +151,47 @@ func evaluate(probe: WindProbe) -> Array[Piece]:
 	if not released.is_empty():
 		_drop_unsupported(released)
 		_refresh()
+	return released
+
+
+## Vidro: cada janela tem o seu vento de quebra (FR12, grau de dano 3). Com um vidro
+## quebrado a casa conta como aberta: a pressão interna sobe de 0,18 para 0,55.
+func _glass_by_wind(speed: float) -> void:
+	glass_min = 1.0e9
+	for p in pieces:
+		if p.glass_v <= 0.0 or p.glass_broken or not p.attached:
+			continue
+		if speed >= p.glass_v:
+			break_glass(p)
+		else:
+			glass_min = minf(glass_min, p.glass_v)
+
+
+## Estilhaça o vidro de uma peça (pelo vento ou por um detrito). Devolve se quebrou agora.
+func break_glass(p: Piece) -> bool:
+	if p.glass_v <= 0.0 or p.glass_broken:
+		return false
+	p.glass_broken = true
+	for window in p.windows:
+		if is_instance_valid(window):
+			window.set_instance_shader_parameter(&"glass_broken", 1.0)
+	if p.attached:
+		breached = true
+	shattered.append(p)
+	return true
+
+
+## Impacto de detrito numa peça presa: tira `damage` (fração) da resistência; se não
+## sobra nada, a peça se solta na hora (e leva quem ficou sem apoio). Devolve as soltas.
+func hit(p: Piece, damage: float) -> Array[Piece]:
+	var released: Array[Piece] = []
+	if not p.attached or damage <= 0.0:
+		return released
+	p.health = maxf(0.0, p.health - damage)
+	if p.health <= 0.0:
+		_detach(p, released)
+		_drop_unsupported(released)
+	_refresh()
 	return released
 
 
@@ -178,7 +238,8 @@ func _refresh() -> void:
 	for p in pieces:
 		if p.attached:
 			attached_count += 1
-			weakest = minf(weakest, p.v_fail)
+			# peça danificada por detrito falha com menos vento: carga vai com o quadrado dele
+			weakest = minf(weakest, p.v_fail * sqrt(p.health))
 		elif p.kind == Piece.Kind.WALL or p.kind == Piece.Kind.ROOF or p.kind == Piece.Kind.GABLE or p.kind == Piece.Kind.SHED:
 			breached = true
 	done = attached_count == 0

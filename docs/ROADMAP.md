@@ -10,11 +10,12 @@ Estado em 01/12/2026: primeira versão jogável. O que já existe está em [FISI
   carros, móveis e objetos soltos.
 - Aerodinâmica de corpo rígido (placa, autorrotação, Magnus, decolagem) e partículas no mesmo vento.
 - Modo furacão (vento reto), presets EF0–EF5 autocalibrados, tornado dirigível.
-- 45 verificações sem GPU + autoteste da GPU.
+- 85 verificações sem GPU + autoteste da GPU.
+- Destruição fina (fase 3): peça solta que quebra, árvore que parte no tronco, míssil de vento, vidro.
 
 ## Fases até o MVP
 
-A fase 1 é o que está em "Feito". O MVP é a fase 5 fechada: um executável que alguém abre, escolhe a
+A fase 1 é o que está em "Feito" (que já soma as fases 2 e 3). O MVP é a fase 5 fechada: um executável que alguém abre, escolhe a
 tempestade e vê um tornado crível destruir um vilarejo crível, a 60 fps na RTX 4060, com som.
 
 Cada fase termina com: testes sem GPU e `--selftest` passando, medição de desempenho no preset `high`,
@@ -57,13 +58,44 @@ Ficou de fora:
   no item "Imagem e som".
 - O céu é estático (sem nuvens que andam além da camada do raymarch).
 
-### Fase 3: destruição fina
+### Fase 3: destruição fina · feita em 01/12/2026
 
-- Painel solto quebra em tábuas ao bater com força (pré-fraturado, trocado na hora), soltando lascas.
-- Árvore quebra no tronco (o toco fica) além de desenraizar; galhos saem antes.
-- Detrito rápido danifica o que ainda está preso (o "míssil de vento").
-- Vidro das janelas estilhaça antes de a parede cair.
-- Verificações novas em `tools/run_tests.gd` para cada regra de quebra.
+Imagens: [painéis virando tábuas](media/fase3-quebra.png), [árvore partida](media/fase3-arvore-partida.png),
+[vilarejo depois da passagem](media/fase3-vilarejo.png). Regras, fórmulas e limiares: [FISICA.md, seção 6](FISICA.md).
+
+- **Peça solta quebra ao bater**: painel de parede e de telhado, parede interna, empena e cerca viram 3 a
+  6 tábuas ou placas; galpão e trailer viram 5 placas, que ainda quebram uma vez. Limiar de 8,4 m/s de
+  variação brusca de velocidade, tirado da energia de flexão da madeira. Massa conservada, mesmo
+  material e padrão, lascas e pó. O impacto é achado comparando a velocidade entre duas atualizações do
+  rodízio (sem sinal de contato).
+- **Árvore parte no tronco**: critério do ForestGALES (momento de quebra ∝ d³ contra o de tombamento
+  ∝ massa do fuste). No vilarejo padrão 7 de 46 partem; o toco fica, a copa vira o corpo solto. Galhos
+  e folhas saem como partícula a partir de 27 e 33 m/s.
+- **Míssil de vento**: detrito a mais de 15 m/s que bate numa peça presa tira resistência dela na
+  proporção da energia (6,8 kJ do ensaio de abrigo soltam um painel de parede nominal).
+- **Vidro**: estilhaça a 43 m/s ±10% ou com um impacto, e a casa passa a contar como aberta.
+- **Testes**: 45 → 85 verificações.
+- **Dano agregado** (antes → depois): EF1 0 → 0% · EF2 18 → 26–30% · EF3 57 → 65–68% · EF4 74 → 77–83% ·
+  EF5 88 → 96%. A maior parte da subida é o vidro abrindo a casa (o telhado sai com 46 m/s em vez de 53).
+- **Custo** (preset `high`, RTX 4060 Laptop): física média no pior intervalo de 4 s: EF3 6,6 → 8,0 ms
+  (pico 7,3 → 8,5), EF5 8,7 → 9,4 ms (pico 10,0 → 11,4); 77 a 100 fps durante a passagem, contra 77 a
+  105 antes. A medição varia ±1 ms de uma execução para outra.
+
+Ficou de fora:
+
+- A copa da árvore partida quase nunca fica caída ao lado do toco: voa com o vento como a árvore
+  desenraizada (a aerodinâmica da árvore é a da fase 1 e a deixa leve demais). Rever a caixa e o
+  coeficiente da árvore solta.
+- O pedaço não quebra de novo, não colide com os outros detritos (só com o chão e com o que está preso)
+  e é reciclado quando o teto enche: em EF4 e EF5 os mais antigos somem do chão.
+- Os enfeites da peça (janela, porta, cobertura de entrada, testeira) somem quando ela quebra: não são
+  repartidos entre as tábuas.
+- O míssil não fura: ou enfraquece ou solta o painel inteiro. Árvore, poste e carro não são alvo.
+- Fratura de alvenaria (chaminé) e tensão propagada no grafo de suporte: seguem na lista abaixo.
+- A calibração da escala EF não foi refeita para descontar o efeito do vidro (o `v_fail` do telhado
+  ainda é o de casa fechada): é uma decisão a tomar, não um ajuste de passagem.
+- O limiar de quebra é um só para todas as peças de madeira; $\eta$ = 0,5 e a energia que solta o painel
+  são estimativas sem ensaio por trás.
 
 ### Fase 4: atmosfera, som e controle
 
@@ -80,17 +112,14 @@ Ficou de fora:
 
 ## Depois do MVP: destruição mais fina (o "engine de destruição")
 
-1. **Peças que quebram ao bater.** Hoje um painel solto fica inteiro para sempre. Passo seguinte:
-   ao colidir acima de um impulso limite, trocar o painel por 3 a 6 tábuas (pré-fraturadas na criação,
-   escondidas até a hora) e soltar lascas como partículas. Sinal de contato do Jolt: `contact_monitor`
-   só nas peças soltas e rápidas, para não pagar em todas.
-2. **Fratura Voronoi pré-calculada** para alvenaria (chaminé, muro): Blender Cell Fracture → glTF, ou o
+1. **Fratura Voronoi pré-calculada** para alvenaria (chaminé, muro): Blender Cell Fracture → glTF, ou o
    addon `robertvaradan/voronoishatter` (MIT). Ver [pesquisa/06](pesquisa/06-destruicao-e-corpos-rigidos.md).
-3. **Tensão propagada no grafo de suporte.** Hoje a carga é local por peça. O solver de tensão do
+2. **Tensão propagada no grafo de suporte.** Hoje a carga é local por peça. O solver de tensão do
    NVIDIA Blast distribui a carga pelo caminho até o chão: paredes de baixo sentiriam o telhado puxando.
-4. **Árvores que quebram no tronco** (toco fica, copa voa) além de desenraizar; galhos soltos antes disso.
-5. **Míssil de vento**: dano por impacto de detrito em peça presa (a tábua de 6,8 kg a 45 m/s do
-   ensaio de abrigo). Hoje detrito só empurra por colisão, não quebra o que está preso.
+3. **Quebra mais fina**: segundo nível para as tábuas, enfeites repartidos entre os pedaços, furo de
+   míssil na parede em vez de soltar o painel, dano de impacto em árvore, poste e carro.
+4. **Árvore solta com aerodinâmica própria** (copa porosa que deita no chão em vez de rolar 100 m).
+5. **Recalibrar os `v_fail` pela escala EF com o vidro no modelo** (hoje o vidro soma por cima).
 
 ## Vento
 

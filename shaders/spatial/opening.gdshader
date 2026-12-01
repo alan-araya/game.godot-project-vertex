@@ -11,6 +11,8 @@ render_mode cull_back;
 uniform vec3 trim_color : source_color = vec3(0.9, 0.9, 0.86);
 uniform vec3 leaf_color : source_color = vec3(0.3, 0.2, 0.14);
 uniform bool door = false;
+// 1 = vidro estilhaçado: sobra o vão escuro, com cacos presos à moldura
+instance uniform float glass_broken = 0.0;
 
 // distância (com sinal) até a borda de um retângulo centrado: negativa por dentro
 float box_sd(vec2 p, vec2 half_size) {
@@ -97,6 +99,20 @@ void fragment() {
 					albedo = behind * mix(0.35, 1.0, recess);
 					rough = 0.07;
 					spec = 0.85;
+					if (glass_broken > 0.5) {
+						// cacos em dente junto à moldura e às travessas; o resto é o vão aberto
+						float edge = min(-sd, bar);
+						float tooth = noise_c(vec3(q * 6.0, piece_seed * 5.0), 3.0);
+						float fine = noise_c(vec3(q * 23.0, piece_seed * 9.0), 3.0);
+						if (edge > 0.015 + 0.16 * tooth * tooth + 0.05 * fine) {
+							albedo = behind * 0.22;
+							rough = 0.95;
+							spec = 0.05;
+						} else {
+							// o caco que ficou: mais claro na aresta quebrada
+							albedo = mix(albedo, vec3(0.55, 0.62, 0.64), 0.25);
+						}
+					}
 				}
 			} else {
 				// chanfro da moldura para dentro

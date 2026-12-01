@@ -24,6 +24,10 @@ const R := 3.0
 const VARIANTS := 3
 
 static var _cache: Dictionary = {}
+## eixo do tronco de cada malha ({pts, radii}) e a malha só da casca (para o toco)
+static var _trunks: Dictionary = {}
+static var _stumps: Dictionary = {}
+static var _trunk_tmp: Dictionary = {}
 static var _ico_dirs := PackedVector3Array()
 static var _ico_faces := PackedInt32Array()
 static var _ico_base_faces := PackedInt32Array()
@@ -35,6 +39,27 @@ static func mesh(species: Species, variant: int) -> ArrayMesh:
 	if not _cache.has(key):
 		_cache[key] = _build(species, variant)
 	return _cache[key]
+
+
+## Centro e raio do tronco na altura `y` (m, no tamanho nominal da malha).
+static func trunk_at(species: Species, variant: int, y: float) -> Dictionary:
+	mesh(species, variant)
+	var path: Dictionary = _trunks.get(species * 16 + variant, {})
+	if path.is_empty():
+		return {"center": Vector3(0.0, y, 0.0), "radius": 0.2}
+	return {"center": _path_point(path, y), "radius": _path_radius(path, y)}
+
+
+## Só a superfície da casca da mesma malha: é o que o toco desenha (cortado no shader).
+static func stump_mesh(species: Species, variant: int) -> ArrayMesh:
+	var key := species * 16 + variant
+	if not _stumps.has(key):
+		var full := mesh(species, variant)
+		var m := ArrayMesh.new()
+		m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, full.surface_get_arrays(0))
+		m.custom_aabb = full.custom_aabb
+		_stumps[key] = m
+	return _stumps[key]
 
 
 static func triangle_count(m: ArrayMesh) -> int:
@@ -68,6 +93,7 @@ static func _build(species: Species, variant: int) -> ArrayMesh:
 	rng.seed = 7919 * (species + 1) + 104729 * (variant + 1)
 	var bark := _new_surface()
 	var leaf := _new_surface()
+	_trunk_tmp = {}
 	match species:
 		Species.OAK:
 			_oak(bark, leaf, rng)
@@ -77,6 +103,7 @@ static func _build(species: Species, variant: int) -> ArrayMesh:
 			_conifer(bark, leaf, rng)
 		_:
 			_shrub(bark, leaf, rng)
+	_trunks[species * 16 + variant] = _trunk_tmp
 	var m := ArrayMesh.new()
 	_commit(m, bark)
 	_commit(m, leaf)
@@ -92,6 +119,7 @@ static func _oak(bark: Dictionary, leaf: Dictionary, rng: RandomNumberGenerator)
 	var crown_c := Vector3(0.0, H - R, 0.0)
 	var crown_r := Vector3(R, R * 0.85, R)
 	var trunk := _trunk_path(rng, H * 0.7, 0.34, 0.12, 0.35)
+	_trunk_tmp = trunk
 	_tube(bark, trunk.pts, trunk.radii, 8, [0.0, 0.0], [0.0, 0.0], 0.0, 0.0, 5, rng.randf() * TAU)
 	_roots(bark, rng, 0.34, 5)
 	var n1 := rng.randi_range(5, 6)
@@ -119,6 +147,7 @@ static func _poplar(bark: Dictionary, leaf: Dictionary, rng: RandomNumberGenerat
 	var crown_c := Vector3(0.0, H * 0.6, 0.0)
 	var crown_r := Vector3(R * 0.5, H * 0.42, R * 0.5)
 	var trunk := _trunk_path(rng, H * 0.92, 0.3, 0.05, 0.15)
+	_trunk_tmp = trunk
 	_tube(bark, trunk.pts, trunk.radii, 8, [0.0, 0.0], [0.0, 0.0], 0.0, 0.0, 4, rng.randf() * TAU)
 	_roots(bark, rng, 0.3, 4)
 	var n1 := 9
@@ -139,6 +168,7 @@ static func _conifer(bark: Dictionary, leaf: Dictionary, rng: RandomNumberGenera
 	var crown_c := Vector3(0.0, H * 0.55, 0.0)
 	var crown_r := Vector3(R * 0.95, H * 0.5, R * 0.95)
 	var trunk := _trunk_path(rng, H * 0.97, 0.27, 0.03, 0.08)
+	_trunk_tmp = trunk
 	_tube(bark, trunk.pts, trunk.radii, 8, [0.0, 0.0], [0.0, 0.0], 0.0, 0.0, 4, rng.randf() * TAU)
 	_roots(bark, rng, 0.27, 4)
 	var tiers := 7

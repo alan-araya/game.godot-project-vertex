@@ -24,7 +24,7 @@ fogo), do qual herda a base de compute do Godot (`GpuKit`), o ruído 3D e a estr
   de suporte.
 - **Detritos com aerodinâmica de placa**: força normal por face, autorrotação, Magnus e decolagem do
   chão. Um carro de 1500 kg desliza com ~49 m/s e só decola com ~88 m/s, como nos ensaios publicados.
-- **Testado**: 45 verificações da física sem GPU e um autoteste que compara o solver da GPU com o
+- **Testado**: 85 verificações da física sem GPU e um autoteste que compara o solver da GPU com o
   modelo analítico (erro médio do perfil tangencial: 6%).
 
 Fórmulas, fontes e resultados dos testes: [docs/FISICA.md](docs/FISICA.md).

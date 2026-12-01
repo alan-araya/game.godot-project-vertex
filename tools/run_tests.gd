@@ -27,6 +27,14 @@ func _run() -> void:
 	_test_aero()
 	print("== falha progressiva ==")
 	_test_structure()
+	print("== destruição fina: quebra por impacto ==")
+	_test_fracture()
+	print("== destruição fina: árvore, tronco × raiz ==")
+	_test_tree()
+	print("== destruição fina: vidro ==")
+	_test_glass()
+	print("== destruição fina: míssil de vento ==")
+	_test_missile()
 	print("")
 	print("TESTES: %d verificações, %d falhas -> %s" % [_checks, _failures, "PASSOU" if _failures == 0 else "FALHOU"])
 	quit(0 if _failures == 0 else 1)
@@ -256,3 +264,234 @@ func _test_structure() -> void:
 	gone = s.evaluate(probe)
 	_check(s.attached_count == 0 and s.done, "80 m/s: tudo se vai; quem perdeu o caminho até o chão cai junto (%d peças)" % gone.size())
 	_check(_near(s.damage(), 1.0, 1e-6), "dano = 100%")
+
+
+# ---- destruição fina (fase 3) -------------------------------------------------------
+
+func _test_fracture() -> void:
+	var vc := Fracture.critical_speed()
+	_check(_near(vc, 5.96, 0.02), "velocidade crítica da madeira, MOR / (3·raiz(E·rho)) = %.2f m/s" % vc)
+	var vb := Fracture.break_speed()
+	_check(_near(vb, 8.43, 0.03) and _near(vb * vb / (2.0 * SimConfig.GRAVITY), 3.6, 0.1),
+		"limiar de quebra: variação brusca de %.1f m/s (cair deitada de %.1f m)" % [vb, vb * vb / (2.0 * SimConfig.GRAVITY)])
+	_check(not Fracture.breaks(vb - 0.5) and Fracture.breaks(vb + 0.5), "abaixo do limiar a peça fica inteira, acima quebra")
+
+	# o vento e a gravidade não contam como impacto: só o que sobra da conta
+	var force := Vector3(900.0, 300.0, 0.0)
+	var v0 := Vector3(12.0, -3.0, 4.0)
+	var dt := 0.05
+	var v1 := v0 + (force / 60.0 + Vector3(0.0, -SimConfig.GRAVITY, 0.0)) * dt
+	_check(Fracture.contact_dv(v1, v0, force, 60.0, dt) < 1.0e-4, "voo livre com vento e gravidade: variação de contato = 0")
+	_check(_near(Fracture.contact_dv(Vector3.ZERO, Vector3(0.0, -10.0, 0.0), Vector3.ZERO, 60.0, dt), 10.0, 1.0e-3),
+		"queda a 10 m/s que para no chão: impacto de 10 m/s (quebra)")
+	_check(Fracture.contact_dv(Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, 60.0, dt) < Fracture.MISSILE_MIN_DV, "peça parada no chão não é impacto (só o peso)")
+	# cerca de 30 kg prensada contra uma parede por 6 kN de vento: a parede devolve a força
+	# inteira (200 m/s² × 0,05 s = 10 m/s de impulso por leitura), mas nada bateu
+	_check(Fracture.contact_dv(Vector3.ZERO, Vector3.ZERO, Vector3(6000.0, 0.0, 0.0), 30.0, dt) < 1.0e-6
+		and Fracture.contact_impulse(Vector3.ZERO, Vector3.ZERO, Vector3(6000.0, 0.0, 0.0), 30.0, dt).length() > Fracture.break_speed(),
+		"peça prensada pelo vento contra a parede não é impacto: a velocidade não mudou")
+
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 11
+	var size := Vector3(2.7, 2.8, 0.2)
+	var strips := Fracture.plan_strips(size, 0, rng)
+	var share := 0.0
+	var width := 0.0
+	var moment := 0.0
+	for part in strips:
+		share += float(part.share)
+		width += float(part.size.x)
+		moment += float(part.share) * float(part.pos.x)
+	_check(strips.size() >= Fracture.MIN_PARTS and strips.size() <= Fracture.MAX_PARTS and _near(width, 2.7, 1.0e-4),
+		"painel de 2,7 m vira %d tábuas que somam a largura dele" % strips.size())
+	_check(_near(share, 1.0, 1.0e-5) and absf(moment) < 1.0e-4, "plano de corte: as frações de massa somam 1 e o centro de massa não muda")
+
+	# troca de verdade: painel solto voando e girando
+	var mass := 2.7 * 2.8 * Village.WALL_DENSITY
+	var wall := _piece(Piece.Kind.WALL, size, mass, Transform3D(Basis(Vector3.UP, 0.6), Vector3(3.0, 5.0, -2.0)))
+	wall.breaks_left = Fracture.levels(Piece.Kind.WALL)
+	wall.color = Color(0.2, 0.4, 0.6)
+	wall.body.linear_velocity = Vector3(18.0, -6.0, 3.0)
+	wall.body.angular_velocity = Vector3(0.0, 2.0, 0.0)
+	var parts := Fracture.shatter(wall, rng)
+	var total := 0.0
+	var same := true
+	var worst_dv := 0.0
+	for f in parts:
+		total += f.mass
+		same = same and f.color == wall.color and f.fragment and f.breaks_left == 0 and not f.attached and _near(f.body.mass, f.mass, 1.0e-4)
+		worst_dv = maxf(worst_dv, (f.body.linear_velocity - Vector3(18.0, -6.0, 3.0)).length())
+	_check(parts.size() >= 3 and parts.size() <= 6 and _near(total, mass, 1.0e-3), "quebra conserva a massa: %d pedaços somam %.1f kg (painel: %.1f kg)" % [parts.size(), total, mass])
+	_check(same and worst_dv < 2.0 * 1.4 + 1.3, "os pedaços herdam cor e velocidade (desvio máximo %.1f m/s, do giro e do estalo) e não quebram de novo" % worst_dv)
+	_check(wall.body.is_queued_for_deletion(), "o corpo do painel inteiro é liberado")
+
+	var gable := Fracture.plan_prism(Vector3(8.0, 2.2, 0.2), rng)
+	share = 0.0
+	var inside := true
+	for part in gable:
+		share += float(part.share)
+		inside = inside and float(part.size.y) <= 2.2 + 1.0e-4 and _near(float(part.pos.y) - float(part.size.y) * 0.5, -1.1, 1.0e-4)
+	_check(_near(share, 1.0, 1.0e-5) and inside, "empena: %d tábuas em pé na base do triângulo, frações somam 1" % gable.size())
+
+	# galpão: dois níveis (placas, depois tábuas), massa conservada nos dois
+	var shed_mass := 900.0
+	var shed := _piece(Piece.Kind.SHED, Vector3(6.0, 3.0, 4.5), shed_mass, Transform3D(Basis.IDENTITY, Vector3(40.0, 1.5, 0.0)))
+	shed.breaks_left = Fracture.levels(Piece.Kind.SHED)
+	var plates := Fracture.shatter(shed, rng)
+	total = 0.0
+	for f in plates:
+		total += f.mass
+	var boards := Fracture.shatter(plates[0], rng)
+	var plate_mass := plates[0].mass
+	var board_total := 0.0
+	var final_level := true
+	for f in boards:
+		board_total += f.mass
+		final_level = final_level and f.breaks_left == 0 and Fracture.shatter(f, rng).is_empty() and not f.body.is_queued_for_deletion()
+	_check(plates.size() == 5 and _near(total, shed_mass, 1.0e-3) and plates[0].breaks_left == 1, "galpão vira 5 placas (4 paredes e a cobertura) com a mesma massa")
+	_check(boards.size() >= 3 and _near(board_total, plate_mass, 1.0e-3) and final_level, "uma placa do galpão ainda quebra em %d tábuas, e a tábua não quebra mais (último nível)" % boards.size())
+	_check(Fracture.levels(Piece.Kind.CAR) == 0 and Fracture.levels(Piece.Kind.CHIMNEY) == 0 and Fracture.levels(Piece.Kind.TREE) == 0, "carro, chaminé e árvore não quebram por este caminho")
+
+
+func _test_tree() -> void:
+	# exemplo da pesquisa/02: d = 0,30 m, MOR = 40 MPa, f_nó = 0,85 -> 90 kN·m
+	_check(_near(Fracture.snap_moment(0.3, 40.0e6) / 1000.0, 90.1, 0.3), "momento de quebra do tronco de 30 cm: %.1f kN·m (ForestGALES)" % (Fracture.snap_moment(0.3, 40.0e6) / 1000.0))
+	_check(_near(Fracture.snap_moment(0.6, 40.0e6) / Fracture.snap_moment(0.3, 40.0e6), 8.0, 1.0e-6), "o momento de quebra cresce com d³")
+	var oak := Fracture.tree_mode(TreeBuilder.Species.OAK, 10.0, 0.5, 0.5)
+	_check(not oak.snap and oak.m_snap > oak.m_uproot, "carvalho atarracado (d = %.0f cm): a raiz cede antes (%.0f contra %.0f kN·m) -> desenraiza" % [oak.dbh * 100.0, oak.m_uproot / 1000.0, oak.m_snap / 1000.0])
+	var poplar := Fracture.tree_mode(TreeBuilder.Species.POPLAR, 12.0, 0.8, 0.9)
+	_check(poplar.snap, "álamo esguio e bem enraizado (d = %.0f cm): o tronco parte antes (%.0f contra %.0f kN·m)" % [poplar.dbh * 100.0, poplar.m_snap / 1000.0, poplar.m_uproot / 1000.0])
+	var loose := Fracture.tree_mode(TreeBuilder.Species.POPLAR, 12.0, 0.8, 0.0)
+	_check(not loose.snap and _near(loose.m_snap, poplar.m_snap, 1.0e-6), "o mesmo álamo com raiz fraca (C_reg mínimo) desenraiza: o solo decide")
+	_check(not Fracture.tree_mode(TreeBuilder.Species.SHRUB, 3.5, 1.0, 1.0).snap, "arbusto nunca parte no tronco")
+	# a mistura do vilarejo: a escala EF põe o tronco partido ~7 m/s acima do desenraizamento,
+	# com ±20%: algo como 1 árvore em 7 parte antes de tombar
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 5
+	var snapped := 0
+	for i in 4000:
+		var pick := rng.randf()
+		var species := TreeBuilder.Species.OAK
+		if pick < 0.2:
+			species = TreeBuilder.Species.POPLAR
+		elif pick < 0.44:
+			species = TreeBuilder.Species.CONIFER
+		elif pick < 0.57:
+			species = TreeBuilder.Species.SHRUB
+		if Fracture.tree_mode(species, rng.randf_range(7.0, 13.0), rng.randf(), rng.randf()).snap:
+			snapped += 1
+	var fraction := snapped / 4000.0
+	_check(fraction > 0.05 and fraction < 0.3, "no vilarejo %.0f%% das árvores partem no tronco, o resto desenraiza" % (fraction * 100.0))
+
+	# troca de verdade: toco estático + copa solta, massa conservada
+	if _world == null:
+		_world = Node3D.new()
+		root.add_child(_world)
+	var h := 12.0
+	var trunk_r := 0.16 + h * 0.018
+	var trunk_h := 8.0
+	var com := h * 0.4
+	var body := RigidBody3D.new()
+	var mesh := MeshInstance3D.new()
+	mesh.mesh = TreeBuilder.mesh(TreeBuilder.Species.POPLAR, 0)
+	mesh.position = Vector3(0.0, -com, 0.0)
+	mesh.scale = Vector3(1.0, h / TreeBuilder.H, 1.0)
+	body.add_child(mesh)
+	var trunk_shape := CollisionShape3D.new()
+	var box := BoxShape3D.new()
+	box.size = Vector3(trunk_r * 1.6, trunk_h, trunk_r * 1.6)
+	trunk_shape.shape = box
+	trunk_shape.position = Vector3(0.0, trunk_h * 0.5 - com, 0.0)
+	body.add_child(trunk_shape)
+	_world.add_child(body)
+	body.global_position = Vector3(80.0, com, 0.0)
+	var tree := Piece.wrap(body, Vector3(2.0, h * 0.5, 2.0), 700.0, Piece.Kind.TREE)
+	var cut := 1.8
+	tree.tree = {"snap": true, "cut": cut, "species": TreeBuilder.Species.POPLAR, "variant": 0, "mesh": mesh,
+		"trunk_shape": trunk_shape, "trunk_r": trunk_r, "trunk_h": trunk_h, "com": com, "h": h}
+	var before := _world.get_child_count()
+	Fracture.snap_tree(tree)
+	var stump := _world.get_child(_world.get_child_count() - 1) as StaticBody3D
+	var stump_kg := Fracture.stump_mass(trunk_r, cut)
+	_check(_world.get_child_count() == before + 1 and stump != null and stump.collision_layer == Piece.LAYER_GROUND,
+		"árvore partida: o toco fica como corpo estático na camada do chão")
+	_check(_near(tree.mass + stump_kg, 700.0, 1.0e-3) and _near(body.mass, tree.mass, 1.0e-4), "toco (%.0f kg) + copa (%.0f kg) = massa da árvore" % [stump_kg, tree.mass])
+	var bottom := trunk_shape.position.y - box.size.y * 0.5 + com
+	var stump_box := (stump.get_child(1) as CollisionShape3D).shape as BoxShape3D
+	_check(_near(bottom, cut, 1.0e-4) and _near(stump_box.size.y, cut, 1.0e-4), "a colisão do tronco é dividida no corte (%.1f m do chão)" % cut)
+	_check(Fracture.BRANCH_LARGE_WIND < Village.V_TREE * 0.9 and Fracture.BRANCH_SMALL_WIND < Fracture.BRANCH_LARGE_WIND,
+		"galhos saem antes de a árvore cair: pequenos a %.1f, grandes a %.1f, árvore a ~%.0f m/s" % [Fracture.BRANCH_SMALL_WIND, Fracture.BRANCH_LARGE_WIND, Village.V_TREE])
+
+
+## Casa mínima: uma parede com janela presa ao chão e uma água de telhado em cima.
+func _glass_house(x: float, glass_v: float) -> Structure:
+	var s := Structure.new()
+	var wall := _piece(Piece.Kind.WALL, Vector3(2.7, 2.8, 0.2), 340.0, Transform3D(Basis.IDENTITY, Vector3(x, 1.4, 0.0)))
+	wall.area = 2.7 * 2.8
+	wall.v_fail = 60.0
+	wall.normal_local = Vector3(0, 0, 1)
+	wall.ground_w = 0.5
+	wall.glass_v = glass_v
+	s.add(wall)
+	var roof := _piece(Piece.Kind.ROOF, Vector3(2.7, 0.14, 2.5), 190.0, Transform3D(Basis.IDENTITY, Vector3(x, 2.9, 0.0)))
+	roof.area = 2.7 * 2.5
+	roof.v_fail = 53.0
+	s.add(roof)
+	s.bond(0, 1, 0.3)
+	s.ref_points.append(Vector3(x, 3.0, 6.0))
+	s.finalize()
+	return s
+
+
+func _test_glass() -> void:
+	var probe := FakeProbe.new()
+	var s := _glass_house(100.0, Village.V_GLASS)
+	probe.wind = Vector3(0, 0, 40.0)
+	s.evaluate(probe)
+	_check(not s.pieces[0].glass_broken and not s.breached, "40 m/s: o vidro aguenta e a casa segue fechada")
+	probe.wind = Vector3(0, 0, 45.0)
+	var gone := s.evaluate(probe)
+	_check(s.pieces[0].glass_broken and s.breached and gone.is_empty() and s.attached_count == 2,
+		"45 m/s: o vidro estilhaça (limiar %.0f m/s), a casa conta como aberta e nenhuma peça caiu" % Village.V_GLASS)
+	_check(s.shattered.size() == 1 and s.glass_min > 1.0e8, "a janela quebrada é avisada uma vez só (para os cacos)")
+	# com a casa aberta o telhado sai com menos vento: 53·raiz(1,18 / 1,55) = 46 m/s
+	var closed := _glass_house(120.0, 0.0)
+	probe.wind = Vector3(0, 0, 49.0)
+	var gone_open := s.evaluate(probe)
+	var gone_closed := closed.evaluate(probe)
+	_check(gone_open.size() == 1 and gone_open[0].kind == Piece.Kind.ROOF and gone_closed.is_empty(),
+		"49 m/s: o telhado da casa de vidro quebrado sai; o da casa fechada (falha a 53) fica")
+	_check(Village.V_GLASS < Village.V_ROOF and Village.V_GLASS * 1.1 < Village.V_WALL, "o vidro quebra antes de o telhado e as paredes caírem")
+
+
+func _test_missile() -> void:
+	var nominal := Fracture.nominal_wall_strength()
+	_check(_near(Fracture.missile_test_energy() / 1000.0, 6.8, 0.05), "míssil de ensaio: tábua de 6,8 kg a 44,7 m/s = %.1f kJ" % (Fracture.missile_test_energy() / 1000.0))
+	_check(_near(Fracture.missile_damage(Fracture.MISSILE_MASS, Fracture.MISSILE_SPEED, nominal), 1.0, 1.0e-6),
+		"o míssil de ensaio solta o painel de parede nominal (resistência %.1f kN, trabalho em %.2f m)" % [nominal / 1000.0, Fracture.missile_test_energy() / nominal])
+	_check(not Fracture.is_missile(10.0, 9.0) and not Fracture.is_missile(25.0, 1.0) and Fracture.is_missile(25.0, 6.0),
+		"só conta detrito rápido (>= %.1f m/s) que perde velocidade de repente (>= %.0f m/s)" % [Fracture.MISSILE_MIN_SPEED, Fracture.MISSILE_MIN_DV])
+	var bin := Fracture.missile_damage(13.0, 20.0, nominal)
+	_check(bin > 0.2 and bin < 0.6, "lixeira de 13 kg a 20 m/s tira %.0f%% da resistência do painel: enfraquece, não derruba" % (bin * 100.0))
+	_check(not Fracture.missile_target(Piece.Kind.TREE) and Fracture.missile_target(Piece.Kind.WALL) and Fracture.missile_target(Piece.Kind.ROOF), "alvos: peças de casa, cerca e galpão; árvore e poste não")
+
+	# duas casas iguais; uma leva um impacto que tira metade da resistência da parede
+	var probe := FakeProbe.new()
+	var hit_house := _glass_house(140.0, 0.0)
+	var twin := _glass_house(160.0, 0.0)
+	var gone := hit_house.hit(hit_house.pieces[0], 0.5)
+	_check(gone.is_empty() and _near(hit_house.pieces[0].health, 0.5, 1.0e-6) and hit_house.attached_count == 2, "impacto com metade da energia: a peça fica, com 50% da resistência")
+	# de frente a carga vai com (v / 60)²: com metade da resistência a parede cai acima de 42 m/s
+	probe.wind = Vector3(0, 0, 46.0)
+	var weak := hit_house.evaluate(probe)
+	var strong := twin.evaluate(probe)
+	var wall_fell := false
+	for p in weak:
+		wall_fell = wall_fell or p.kind == Piece.Kind.WALL
+	var twin_wall_fell := false
+	for p in strong:
+		twin_wall_fell = twin_wall_fell or p.kind == Piece.Kind.WALL
+	_check(wall_fell and not twin_wall_fell, "46 m/s: a parede atingida cai (falharia a 60), a gêmea intacta fica")
+	var third := _glass_house(180.0, Village.V_GLASS)
+	gone = third.hit(third.pieces[0], Fracture.missile_damage(Fracture.MISSILE_MASS, Fracture.MISSILE_SPEED, third.pieces[0].strength))
+	_check(gone.size() == 2 and third.done, "impacto com a energia do ensaio: a parede se solta na hora e leva o telhado que ela apoiava")

@@ -21,6 +21,8 @@ extends Node3D
 ##   --shot=<base.png> --shot-times=3,6,10 --quit-after-shot   série no tempo
 ##   --profile=S                   imprime fps, passos/s e tempo de GPU a cada S segundos
 ##   --diag                        com --profile, mede a divergência antes/depois da projeção
+##   --debug-breaks                imprime cada quebra, míssil, vidro e árvore partida, com a posição
+##   --no-breaks --no-missiles     desliga a quebra por impacto ou o míssil de vento (para medir)
 ##   --selftest                    confere a GPU contra o modelo analítico e sai
 ##   --quit-after=S                sai depois de S segundos
 
@@ -61,6 +63,10 @@ var _fps_time := 0.0
 var _sim_steps := 0
 var _profile_every := 0.0
 var _profile_clock := 0.0
+## tempo de física por frame (ms) desde a última linha PERF: soma, pico e amostras
+var _phys_sum := 0.0
+var _phys_max := 0.0
+var _phys_n := 0
 var _shot_done := false
 var _shot_busy := false
 var _shot_index := 0
@@ -126,6 +132,9 @@ func _ready() -> void:
 	add_child(debris)
 	debris.setup(probe, model, sim, obstacles)
 	debris.debug = args.has("debug-debris")
+	debris.log_events = args.has("debug-breaks")
+	debris.enable_breaks = not args.has("no-breaks")
+	debris.enable_missiles = not args.has("no-missiles")
 
 	if not args.has("no-particles"):
 		bursts = BurstParticles.new()
@@ -443,6 +452,10 @@ func _measure(dt: float) -> void:
 		_sim_steps = 0
 	if _profile_every > 0.0:
 		_profile_clock += dt
+		var phys := Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0
+		_phys_sum += phys
+		_phys_max = maxf(_phys_max, phys)
+		_phys_n += 1
 		if _profile_clock >= _profile_every:
 			_profile_clock = 0.0
 			print("PERF t=%.1fs fps=%.1f sim=%.1f Hz volume=%dx%d sonda=%d (atraso %d passos) | %s" % [
@@ -465,6 +478,11 @@ func _gpu_times() -> String:
 			parts.append("%s %.1f" % [rd.get_captured_timestamp_name(i), ms])
 	parts.append("process %.1f" % (Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0))
 	parts.append("physics %.1f" % (Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0))
+	# o valor acima é o do último frame; estes são a média e o pico do intervalo
+	parts.append("physics méd %.1f pico %.1f" % [_phys_sum / maxf(_phys_n, 1.0), _phys_max])
+	_phys_sum = 0.0
+	_phys_max = 0.0
+	_phys_n = 0
 	return " · ".join(parts)
 
 
