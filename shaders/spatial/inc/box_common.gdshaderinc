@@ -31,6 +31,11 @@ varying vec2 v_vol;      // sombra do volume: x sol, y céu
 #define BOX_LIGHT \
 	DIFFUSE_LIGHT += clamp(dot(NORMAL, LIGHT), 0.0, 1.0) * ATTENUATION * LIGHT_COLOR / PI * v_vol.x;
 
+// Direção do raio da câmera até o fragmento, no espaço do objeto (sem escala: em metros
+// como `v_local`). Serve aos efeitos de profundidade desenhados numa face plana (moldura
+// atrás da chapa, cômodo atrás da janela).
+#define BOX_VIEW_RAY normalize(transpose(body_rotation(MODEL_MATRIX)) * (v_world - CAMERA_POSITION_WORLD))
+
 // Madeira crua (cantos de painel, verso de tábua): veios ao longo de `along`.
 vec3 raw_wood(float along, float across, float seed) {
 	float grain = texture(wind_noise, vec3(along * 0.35, across * 7.0, seed)).a;

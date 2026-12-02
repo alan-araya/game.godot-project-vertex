@@ -46,6 +46,16 @@ const SH_SHINGLES := preload("res://shaders/spatial/shingles.gdshader")
 const SH_MASONRY := preload("res://shaders/spatial/masonry.gdshader")
 const SH_WOOD := preload("res://shaders/spatial/wood.gdshader")
 const SH_OPENING := preload("res://shaders/spatial/opening.gdshader")
+const SH_SLAB := preload("res://shaders/spatial/slab.gdshader")
+
+## Tinta de dentro das casas (gesso pintado): branco-gelo, areia, cinza quente, verde e azul
+## claros. Cada casa sorteia uma cor e uma cor de destaque (ver `_house_vis`).
+const INTERIOR_COLORS: Array[Color] = [
+	Color(0.86, 0.84, 0.78), Color(0.84, 0.79, 0.68), Color(0.78, 0.76, 0.72), Color(0.74, 0.79, 0.72),
+	Color(0.73, 0.78, 0.82), Color(0.86, 0.8, 0.72), Color(0.88, 0.87, 0.84),
+]
+## Largura exposta da ripa do revestimento (m): 5, 6 e 7 polegadas.
+const LAPS: Array[float] = [0.13, 0.15, 0.18]
 
 const CAR_COLORS: Array[Color] = [
 	Color(0.7, 0.1, 0.08), Color(0.12, 0.2, 0.5), Color(0.8, 0.8, 0.82), Color(0.1, 0.1, 0.11), Color(0.85, 0.7, 0.1), Color(0.2, 0.4, 0.25),
@@ -75,6 +85,9 @@ var _tree_vis := RandomNumberGenerator.new()
 var _fx := RandomNumberGenerator.new()
 ## Enfeites dos móveis e dos objetos soltos (fase 5): gerador próprio, pelo mesmo motivo.
 var _prop_vis := RandomNumberGenerator.new()
+## Aparência da casa em camadas (tinta de dentro, largura da ripa, cômodos da laje, tubos):
+## gerador próprio, para não deslocar nenhum sorteio de `_vis` nem de `_rng`.
+var _house_vis := RandomNumberGenerator.new()
 var counts := {"casas": 0, "arvores": 0, "cercas": 0, "carros": 0, "postes": 0, "objetos": 0, "pecas": 0, "troncos": 0}
 
 
@@ -87,6 +100,7 @@ func build(p_manager: DebrisManager, p_detail: int, p_seed: int) -> void:
 	_tree_vis.seed = p_seed * 104729 + 71
 	_fx.seed = p_seed * 15485863 + 29
 	_prop_vis.seed = p_seed * 32452843 + 11
+	_house_vis.seed = p_seed * 49979687 + 17
 	_cube = Piece.unit_cube()
 	_footprints.clear()
 	poles.clear()
@@ -256,9 +270,15 @@ func _house(pos: Vector3, yaw: float) -> void:
 	var trim: Color = TRIM_COLORS[_vis.randi() % TRIM_COLORS.size()]
 	var door_color: Color = DOOR_COLORS[_vis.randi() % DOOR_COLORS.size()]
 	var shutters := _vis.randf() < 0.45
-	var wall_mat := _shader_mat(SH_SIDING, {"base_color": wall_color, "trim_color": trim})
-	# empena em tábuas em pé com mata-junta, um tom abaixo da parede
-	var gable_mat := _shader_mat(SH_SIDING, {"base_color": wall_color.darkened(0.07), "trim_color": trim, "vertical": true, "lap": 0.28, "skirt": 0.0})
+	# casa em camadas: tinta de dentro (e a de uma parede de destaque) e a largura da ripa
+	var paint: Color = INTERIOR_COLORS[_house_vis.randi() % INTERIOR_COLORS.size()]
+	var accent: Color = INTERIOR_COLORS[_house_vis.randi() % INTERIOR_COLORS.size()].darkened(0.06)
+	var lap: float = LAPS[_house_vis.randi() % LAPS.size()]
+	var wall_mat := _shader_mat(SH_SIDING, {"base_color": wall_color, "trim_color": trim, "interior_color": paint, "accent_color": accent, "lap": lap})
+	# empena em tábuas em pé com mata-junta, um tom abaixo da parede; por dentro, o sótão
+	var gable_mat := _shader_mat(SH_SIDING, {"base_color": wall_color.darkened(0.07), "trim_color": trim, "vertical": true, "lap": 0.28, "skirt": 0.0,
+		"inner_side": 1, "contact_ao": false})
+	var inner_mat := _shader_mat(SH_SIDING, {"mode": 2, "thick": 0.12, "interior_color": paint, "accent_color": accent})
 	var roof_mat := _shader_mat(SH_SHINGLES, {"base_color": roof_color})
 	var window_mat := _shader_mat(SH_OPENING, {"trim_color": trim})
 	var door_mat := _shader_mat(SH_OPENING, {"trim_color": trim, "leaf_color": door_color, "door": true})
@@ -285,11 +305,12 @@ func _house(pos: Vector3, yaw: float) -> void:
 	var slab_mesh := MeshInstance3D.new()
 	slab_mesh.mesh = _cube
 	slab_mesh.scale = slab_box.size
-	slab_mesh.material_override = concrete
+	slab_mesh.material_override = _shader_mat(SH_SLAB, {})
 	slab.add_child(slab_mesh)
 	root.add_child(slab)
 	slab.global_transform = base * Transform3D(Basis.IDENTITY, Vector3(0.0, 0.15, 0.0))
 	var floor_y := 0.3
+	_slab_rooms(slab, slab_mesh, W, D, T)
 
 	# ---- paredes: 4 lados em painéis ----
 	var sides := [
@@ -320,9 +341,13 @@ func _house(pos: Vector3, yaw: float) -> void:
 			if side.front and i == mini(door_panel, n - 1):
 				_decor_mat(piece.body, _at(0.0, -H * 0.5 + 1.08, face + 0.025), Vector3(1.08, 2.16, 0.07), door_mat)
 				_porch(piece.body, slab, local.origin.x, H, D, face, trim, roof_mat, concrete)
+				# a porta vista de dentro (meia-altura negativa = porta)
+				piece.skin.set_instance_shader_parameter(&"wall_opening", Vector4((i + 0.5) * pw, 1.08, 0.54, -1.08))
 			elif pw > 1.6 and (side.front or _vis.randf() < 0.8):
 				var ww := minf(1.3, pw * 0.5)
 				_glaze(piece, _decor_mat(piece.body, _at(0.0, 0.15, face + 0.025), Vector3(ww + 0.17, 1.42, 0.07), window_mat))
+				# a janela vista de dentro, em coordenadas da parede (u, altura do piso)
+				piece.skin.set_instance_shader_parameter(&"wall_opening", Vector4((i + 0.5) * pw, H * 0.5 + 0.15, (ww + 0.17) * 0.5, 0.71))
 				# peitoril
 				_decor(piece.body, _at(0.0, 0.15 - 0.735, face + 0.06), Vector3(ww + 0.33, 0.05, 0.14), trim, 0.7)
 				if shutters and pw > ww + 1.0:
@@ -340,7 +365,8 @@ func _house(pos: Vector3, yaw: float) -> void:
 	for i in inner_n:
 		var pw := inner_len / inner_n
 		var local := Transform3D(Basis(Vector3.UP, PI * 0.5), Vector3(W * 0.12, floor_y + H * 0.5, (i + 0.5) * pw - inner_len * 0.5))
-		var piece := _box_piece(root, base * local, Vector3(pw, H, 0.12), pw * H * 28.0, Color(0.88, 0.86, 0.8), Piece.Kind.INNER)
+		var piece := _box_piece(root, base * local, Vector3(pw, H, 0.12), pw * H * 28.0, Color(0.88, 0.86, 0.8), Piece.Kind.INNER, inner_mat)
+		_continue_pattern(piece, piece.skin.get_instance_shader_parameter(&"piece_seed"), Vector3((i + 0.5) * pw, 0.0, 0.0))
 		piece.normal_local = Vector3(0, 0, 1)
 		piece.area = pw * H
 		piece.v_fail = _vary(V_INNER) * quality
@@ -456,6 +482,24 @@ func _house(pos: Vector3, yaw: float) -> void:
 		_car(base * Transform3D(Basis(Vector3.UP, PI * 0.5 + _rng.randf_range(-0.1, 0.1)), Vector3(W * 0.5 + 2.6, 0.0, D * 0.5 + 1.0)))
 
 
+## Cômodos desenhados na laje (`slab.gdshader`): a parede interna de verdade (x = 0,12 W)
+## e três divisórias só de desenho (o lado maior em sala e cozinha, o menor em quarto,
+## banheiro e outro quarto). No banheiro, dois tubos de PVC saem do piso (enfeites).
+func _slab_rooms(slab: Node3D, slab_mesh: MeshInstance3D, W: float, D: float, T: float) -> void:
+	var inner_x := W * 0.12
+	var za := _house_vis.randf_range(-0.15, 0.2) * D
+	var zb := _house_vis.randf_range(-0.2, 0.05) * D
+	var xb := lerpf(inner_x, W * 0.5 - T, _house_vis.randf_range(0.45, 0.6))
+	slab_mesh.set_instance_shader_parameter(&"slab_rooms", Vector4(inner_x, za, zb, xb))
+	slab_mesh.set_instance_shader_parameter(&"piece_seed", _house_vis.randf())
+	# respiro do esgoto e a saída de água junto à parede do fundo do banheiro (a laje tem o
+	# centro a 0,15 m do chão: o piso fica a +0,15)
+	var pvc := _material(Color(0.86, 0.86, 0.83), 0.5)
+	var back := -D * 0.5 + T + 0.12
+	_decor_mat(slab, _at(xb + 0.35, 0.15 + 0.22, back), Vector3(0.09, 0.44, 0.09), pvc, _house_vis)
+	_decor_mat(slab, _at(xb + 0.62, 0.15 + 0.12, back + 0.02), Vector3(0.05, 0.24, 0.05), _material(Color(0.62, 0.4, 0.24), 0.35, 0.6), _house_vis)
+
+
 ## Entrada da casa: patamar e degrau de concreto (ficam com a fundação), e uma cobertura
 ## com dois pilaretes presa ao painel da porta (voa com ele). `door_x` é a posição da
 ## porta ao longo da fachada, no espaço da casa.
@@ -525,7 +569,9 @@ func _shed(pos: Vector3, yaw: float, size: Vector3, trailer: bool = false) -> vo
 	s.name = "Galpao"
 	var color := Color(0.5, 0.2, 0.15) if _rng.randf() < 0.5 else Color(0.55, 0.57, 0.6)
 	var piece := _box_piece(self, Transform3D(Basis(Vector3.UP, yaw), pos + Vector3(0.0, size.y * 0.5, 0.0)), size, (size.x * size.y + size.y * size.z) * 2.0 * 22.0 + size.x * size.z * 20.0, color, Piece.Kind.SHED,
-		_shader_mat(SH_SIDING, {"base_color": color, "mode": 1, "vertical": not trailer, "lap": 0.22 if trailer else 0.3, "skirt": 0.0}))
+		_shader_mat(SH_SIDING, {"base_color": color, "mode": 1, "vertical": not trailer, "lap": 0.22 if trailer else 0.3, "skirt": 0.0,
+			# galpão cinza = chapa trapezoidal galvanizada; vermelho = tábuas; trailer = lambri por dentro
+			"metal": not trailer and color.b > color.r, "inner_look": 1 if trailer else 0}))
 	piece.normal_local = Vector3(0, 0, 1)
 	piece.area = maxf(size.x, size.z) * size.y
 	piece.v_fail = _vary(V_SHED)

@@ -154,7 +154,7 @@ Ficou de fora, ou não ficou bom:
   composição, ver `scripts/fx/rain.gd`. O item abaixo descreve a versão da fase 4.)
 - A chuva atravessa telhados, não espirra no chão e é desenhada antes do raymarch: a gota que está entre
   a câmera e o funil é escurecida por ele. No furacão, de frente para o vento, os riscos convergem para
-  um ponto (correto, mas estranho). O chão molha por igual no mapa inteiro; paredes e telhados não molham.
+  um ponto (correto, mas estranho). O chão molha por igual no mapa inteiro; paredes e telhados molham junto (dez/2026), mas sem escorrimento nem lado de barlavento.
 - O granizo não bate em nada além do chão e não causa dano.
 - O raio não procura o ponto mais alto, não causa dano e o clarão não projeta sombra. A imagem do funil
   estoura para o branco no pico do clarão (o termo do clarão no raymarch é o mesmo de antes).
@@ -371,14 +371,56 @@ canto); as células são poucas por categoria e repetem num chão muito coberto;
 terra (o tau de folha é só dos eventos, de propósito); as tábuas pintadas mostram madeira crua no verso
 mesmo quando a peça era de alvenaria (não há verso por categoria).
 
+### Casas em camadas (física e luz no desenho) · feita em 02/12/2026
+
+Imagens (pares antes/depois): [rua](media/casas-antes-rua.png) → [depois](media/casas-rua.png) ·
+[janela](media/casas-antes-janela.png) → [depois](media/casas-janela.png) · [fachada](media/casas-fachada.png) ·
+[sem telhado](media/casas-antes-sem-telhado.png) → [depois](media/casas-sem-telhado.png) ·
+[por dentro](media/casas-antes-dentro.png) → [depois](media/casas-dentro.png) ·
+[beiral por baixo](media/casas-antes-beiral.png) → [depois](media/casas-beiral.png) ·
+[painéis no chão](media/casas-antes-chao.png) → [depois](media/casas-chao.png) ·
+[laje varrida no EF5](media/casas-antes-laje.png) → [depois](media/casas-laje.png) ·
+[galpão](media/casas-antes-galpao.png) → [depois](media/casas-galpao.png).
+
+Só shader e enfeite: nenhuma massa, área, ligação, `v_fail` ou sorteio de `_rng`/`_vis` mudou.
+
+- **Parede**: fora, o revestimento de sempre com chuva (`rain_wet`) e oclusão junto ao chão e sob o
+  beiral; dentro, gesso pintado (cor por casa, às vezes uma parede de destaque) com rodapé, tomadas,
+  interruptores, quadros e a janela ou a porta vista de dentro (`wall_opening`); nas bordas, a seção
+  (revestimento, OSB, montante 2×6 a cada 40,6 cm com lã de vidro, gesso; travessa em cima e embaixo).
+  As tábuas da quebra levam o mesmo desenho. Parede interna com gesso dos dois lados.
+- **Empena**: por dentro, o sótão (montantes sobre o OSB, com profundidade por `frame_hit`).
+- **Telhado**: por baixo, OSB entre caibros a cada 61 cm com profundidade; nas bordas, telha, OSB e
+  caibro ou vão; molhado, escurece e brilha.
+- **Janela**: cômodo atrás do vidro ("interior mapping": requadro, piso, teto, paredes, porta e móvel),
+  menos cortinas fechadas; vidro quebrado com cacos só junto à moldura e o cômodo no vão; painel solto
+  (`detached`) volta ao vão escuro.
+- **Laje** (`slab.gdshader`): borda de concreto, soleira tratada com chumbadores e pregos, soleira da
+  parede interna, marcas de três divisórias só de desenho, piso por cômodo (tábua, carpete, vinil,
+  cerâmica), flange do vaso e ralo no banheiro, dois tubos (enfeites) saindo do piso.
+- **Galpão e trailer**: galpão cinza em chapa trapezoidal galvanizada com ferrugem; depois de
+  desmontado, as placas mostram terças e montantes por dentro (galpão) ou lambri (trailer).
+- **Custo** (`high`, 36 s, `--screen 0`, base e nova alternadas, 2 de cada): EF3 fps do intervalo
+  129,2/122,9 → 125,0/129,7; EF5 110,4/99,8 → 109,5/96,1 (dentro do ruído de ±10%); render de GPU
+  5,1 → 5,0 ms (EF3) e 6,4 → 5,9/6,5 ms (EF5); chamadas de desenho ~737 → ~770 (EF3) e ~755 → ~795
+  (EF5), objetos +25 (os tubos). `WORLD` igual: peças soltas 696–697 (EF3) e 711–712 (EF5), dano
+  66–68% e 96–97%, como a base.
+
+Ficou devendo: não há forro nem tesouras de verdade (com o telhado fora, vê-se direto dentro dos
+cômodos; os caibros só existem desenhados na face de baixo do painel); as divisórias extras são só
+marcas no piso; o gesso do painel caído fica inteiro e limpo (não rasga nem suja); a seção na borda é
+fina demais para ser lida de longe; o vidro visto de dentro é um cinza claro fixo; o cômodo atrás da
+janela tem tamanho fixo e não sabe dos cômodos da laje; as placas do galpão desmontado não foram vistas
+de perto (o galpão sai voando inteiro e quase nunca quebra ao alcance da câmera).
+
 ## Imagem e som
 
 - Modelos melhores de carro e de móveis (Blender ou TextureCraft): o carro ganhou uma malha simples
   gerada em código na fase 5 e os móveis, enfeites; ainda são formas mínimas. As casas e as árvores
   ganharam materiais e malhas procedurais na fase 2; texturas PBR de arquivo (MaterialCraft) só se o
   procedural não bastar.
-- Grama 3D deitando com o vento; chuva que respeita telhado e espirra no chão; superfícies molhadas
-  além do chão.
+- Grama 3D deitando com o vento; chuva que respeita telhado e espirra no chão; carro, cerca e
+  árvore molhados (parede, telhado e laje já molham).
 - Som: passada de ouvido na mixagem (ninguém ouviu ainda), sirene, reverberação e abafamento dentro de
   casa, mais variações de madeira e de metal (SoundCraft para cortar e medir).
 - Sombra do funil acima da caixa da simulação e sombra da camada de nuvem na cena (o raymarch já as

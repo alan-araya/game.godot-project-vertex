@@ -1,10 +1,13 @@
 // Telhado de telha asfáltica em fiadas: abas de 33 cm, 14 cm expostos por fiada, sombra
-// sob a borda de cada fiada, grânulos e manchas de escorrimento. O verso do painel é
-// chapa de OSB e as bordas são o rufo escuro.
+// sob a borda de cada fiada, grânulos e manchas de escorrimento; molhada, escurece e
+// brilha (rain_wet). O painel é o telhado em camadas: por baixo, o tabuado de OSB entre
+// os caibros 2×6 a cada 61 cm, desenhados com profundidade (frame_hit); nas bordas, a
+// seção (telha, OSB, caibro ou o vão entre dois caibros).
 shader_type spatial;
 render_mode cull_back;
 
 #include "inc/box_common.gdshaderinc"
+#include "inc/frame_common.gdshaderinc"
 
 uniform vec3 base_color : source_color = vec3(0.22, 0.22, 0.24);
 uniform float course = 0.14;   // exposição da fiada (m)
@@ -18,9 +21,12 @@ void vertex() {
 
 void fragment() {
 	vec3 n = v_onormal;
+	vec3 an = abs(n);
 	vec3 albedo;
 	vec3 n_obj = n;
 	float rough = 0.92;
+	float ao = 1.0;
+	float u = v_local.x + piece_offset.x;
 	if (n.y > 0.5) {
 		float s = (v_local.z + piece_offset.z) * slope_dir + 40.0;
 		float x = v_local.x + piece_offset.x;
@@ -47,20 +53,41 @@ void fragment() {
 		albedo = mix(albedo, albedo + vec3(0.018, 0.022, 0.016), smoothstep(0.55, 0.8, patchy));
 		n_obj = normalize(n + vec3(0.0, 0.0, slope_dir) * (shadow * 0.5 - butt * 0.6) * aa
 			+ vec3(granule - 0.5, 0.0, 0.0) * 0.25 * aa);
+		// chuva: a telha encharcada fica quase preta e espelha o céu; a água escorre em filetes
+		float wet = rain_wet * (0.75 + 0.25 * streak);
+		albedo *= 1.0 - 0.45 * wet;
+		rough = mix(rough, 0.28, wet);
 	} else if (n.y < -0.5) {
-		// verso: OSB (lascas de madeira prensadas)
-		float flake = texture(wind_noise, vec3(v_local.x * 1.7, v_local.z * 1.7, piece_seed)).a;
-		float big = texture(wind_noise, vec3(v_local.x * 0.3, v_local.z * 0.3, piece_seed + 0.5)).a;
-		albedo = mix(vec3(0.36, 0.27, 0.15), vec3(0.62, 0.5, 0.3), clamp((flake - 0.5) * 2.5 + big, 0.0, 1.0));
+		// por baixo: OSB entre os caibros, com profundidade
+		vec3 r = BOX_VIEW_RAY;
+		float rn = max(r.y, 1.0e-3);
+		float depth = v_half.y * 2.0 - 0.02;
+		float slope = r.x / rn;
+		vec3 hit = frame_hit(u, slope, depth, RAFTER_GAP, STUD_W);
+		albedo = frame_look(hit, v_local.z + piece_offset.z, r.z / rn, depth, RAFTER_GAP, STUD_W, 0, piece_seed,
+			n, vec3(1.0, 0.0, 0.0), slope, n_obj, ao);
 		rough = 0.8;
 	} else {
-		albedo = base_color * 0.55;
+		// borda: telha, OSB e, embaixo, o caibro ou o vão entre dois caibros
+		float d = v_half.y - v_local.y;
+		bool rafter = stud_dist(u, RAFTER_GAP) < STUD_W * 0.5;
+		if (d < 0.009) {
+			albedo = base_color * 0.6;
+		} else if (d < 0.021) {
+			albedo = osb(vec2(v_local.x + v_local.z, d) * 3.0, piece_seed) * 0.85;
+		} else if (rafter) {
+			albedo = an.x > 0.5 ? lumber(v_local.z, d, piece_seed) : end_grain(vec2(u * 3.0, d), piece_seed);
+		} else {
+			// o vão: o fundo do OSB na sombra
+			albedo = vec3(0.13, 0.1, 0.07);
+			ao *= 0.6;
+		}
 	}
 	ALBEDO = albedo;
 	NORMAL = BOX_NORMAL(n_obj);
 	ROUGHNESS = rough;
 	SPECULAR = 0.25;
-	AO = mix(1.0, v_vol.y, 0.6);
+	AO = mix(1.0, v_vol.y, 0.6) * ao;
 }
 
 void light() {

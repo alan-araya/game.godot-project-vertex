@@ -219,7 +219,9 @@ static func split_decor(body: Node3D, skin: MeshInstance3D, parts: Array[Diction
 			if seed_value != null:
 				slice.set_instance_shader_parameter(&"piece_seed", seed_value)
 			if broken != null:
+				# janela: a fatia é de um painel solto, sem o cômodo atrás
 				slice.set_instance_shader_parameter(&"glass_broken", broken)
+				slice.set_instance_shader_parameter(&"detached", 1.0)
 			slice.set_instance_shader_parameter(&"piece_offset", center - t.origin)
 			slice.set_instance_shader_parameter(&"piece_whole", size * 0.5)
 			pieces[k].body.add_child(slice)
@@ -247,6 +249,7 @@ static func shatter(p: Piece, rng: RandomNumberGenerator) -> Array[Piece]:
 	var seed_value: Variant = skin.get_instance_shader_parameter(&"piece_seed") if skin != null else null
 	var offset: Variant = skin.get_instance_shader_parameter(&"piece_offset") if skin != null else null
 	var slope: Variant = skin.get_instance_shader_parameter(&"slope_dir") if skin != null else null
+	var opening: Variant = skin.get_instance_shader_parameter(&"wall_opening") if skin != null else null
 	var shell := p.kind == Piece.Kind.SHED
 	var axis := split_axis(p)
 	for part in parts:
@@ -272,6 +275,9 @@ static func shatter(p: Piece, rng: RandomNumberGenerator) -> Array[Piece]:
 		piece.skin.set_instance_shader_parameter(&"piece_offset", (offset as Vector3 if offset != null else Vector3.ZERO) + pos)
 		if slope != null:
 			piece.skin.set_instance_shader_parameter(&"slope_dir", slope)
+		if opening != null:
+			# a janela ou a porta vista de dentro, em coordenadas da parede (não muda)
+			piece.skin.set_instance_shader_parameter(&"wall_opening", opening)
 		out.append(piece)
 	split_decor(body, skin, parts, out, axis)
 	body.queue_free()

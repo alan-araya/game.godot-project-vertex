@@ -166,6 +166,10 @@ func release() -> void:
 	body.freeze = false
 	set_free_layers()
 	body.sleeping = false
+	# só aparência: a janela de um painel solto não tem mais o cômodo atrás (opening.gdshader)
+	for window in windows:
+		if is_instance_valid(window):
+			window.set_instance_shader_parameter(&"detached", 1.0)
 
 
 func position() -> Vector3:

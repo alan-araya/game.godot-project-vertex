@@ -177,6 +177,17 @@ TornadoModel (CPU)  ──parâmetros──▶  WindSim (GPU, 60 passos/s)  ─�
   `inc/vortex_common.gdshaderinc` (os uniforms globais e `volume_shadow()`); os de caixa incluem
   `inc/box_common.gdshaderinc`, que desenha o padrão **em metros no espaço do objeto** (acompanha a peça
   que voa). O céu é `shaders/sky/storm_sky.gdshader`.
+- **Casa em camadas (dez/2026, só shader e enfeite)**. A peça continua uma caixa; o desenho é que
+  sabe o que tem dentro dela. `inc/frame_common.gdshaderinc` tem a obra de madeira (montante 2×6 a cada
+  40,6 cm, caibro a cada 61 cm, OSB, lã de vidro, gesso) e duas funções que fazem o grosso:
+  `frame_hit()`/`frame_look()` (estrutura vista pelo lado aberto, com profundidade exata para tiras:
+  o raio da câmera em espaço do objeto vem de `BOX_VIEW_RAY`) e `interior_finish()` (gesso pintado com
+  rodapé, tomadas, quadros e a janela ou a porta vista de dentro). `siding` desenha fora, dentro e a
+  seção nas bordas (`mode` 0 parede externa, 1 galpão/trailer, 2 parede interna; `inner_side` 1 = sótão
+  da empena); `shingles` desenha o OSB entre caibros por baixo e a seção nas bordas; `opening` desenha
+  o cômodo atrás do vidro (`room_behind`, "interior mapping"); `slab.gdshader` é a laje: soleira tratada
+  com chumbadores, soleira da parede interna, marcas de divisórias só de desenho e o piso de cada cômodo
+  (`slab_rooms`, uniform de instância). Tinta de dentro, ripa e cômodos saem de `Village._house_vis`.
 - **Sombra do volume na cena**. `main.gd` expõe `WindSim.shadow_tex` como o uniform global `wind_shadow`
   (r = sol, g = céu). `volume_shadow()` encadeia três leituras de 110 m ao longo do raio do sol e os
   shaders multiplicam a luz direta por ela na função `light()`.
@@ -477,3 +488,15 @@ levantamento bruto (6 arquivos, com fontes e o que não foi confirmado). `docs/R
     de comando cria um arquivo `D:\Godot`, e daí o `Godot_v4.8-beta3_win64_console.exe` falha com
     `CreateProcess failed, error 193`. Ponha sempre aspas nos caminhos (`--shot="D:/Godot Global/..."`);
     se o erro aparecer, procure `/d/Godot` e mova-o para fora.
+61. **O desenho da casa em camadas depende de uniforms de instância que a quebra tem de levar.** A
+    parede guarda a janela ou a porta em `wall_opening` (coordenadas da parede: u desde a ponta da
+    parede, altura do piso), e `Fracture.shatter` a copia para cada tábua; a janela ganha `detached = 1`
+    em `Piece.release` e nas fatias de `split_decor` (sem isso o painel que voa mostraria um quarto atrás
+    do vidro). Os montantes ficam no lugar certo porque `u = v_local.x + piece_offset.x`: painel novo de
+    parede precisa de `_continue_pattern`, senão os montantes recomeçam no meio dele.
+62. **Lado de fora das placas do galpão desmontado** (`siding`, `mode` 1): a placa é a de espessura menor
+    que 10 cm e o lado de fora é o do sinal de `piece_offset` no eixo da espessura (o `pos` de
+    `Fracture.plan_shell` em relação ao centro do galpão). O galpão inteiro tem `piece_offset` zero.
+    Mudou o plano de casca, confira o sinal.
+63. **A empena é um `PrismMesh` em metros, não um cubo escalado**: `v_half` vale 0,5 nela. Por isso a
+    espessura da parede vem do uniform `thick` e a empena não usa `contact_ao` (que precisa da altura).
