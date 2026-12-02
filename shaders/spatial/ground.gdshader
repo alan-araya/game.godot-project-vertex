@@ -11,6 +11,9 @@ shader_type spatial;
 render_mode cull_back;
 
 #include "inc/vortex_common.gdshaderinc"
+// rastro do tornado: quanto de sujeira ficou em cada lugar (0..1), 4 m por texel sobre a caixa
+// da simulação (GroundLitter, atualizado pela sonda; só sobe)
+global uniform sampler2D ground_litter : filter_linear, repeat_disable;
 
 uniform float road_half = 3.6;
 uniform float verge = 1.6;
@@ -140,6 +143,20 @@ void fragment() {
 
 	vec3 col = mix(grass, soil, soil_mix);
 	col = mix(col, asphalt, road);
+
+	// ---- rastro: onde o vento forte passou o chão fica sujo (terra arrastada, grama arrancada,
+	// lama de folha moída). Em manchas, pelo ruído médio e fino; no asfalto, uma película.
+	vec2 luv = (p - wind_box_min.xz) / wind_box_size.xz;
+	float litter = 0.0;
+	if (all(greaterThan(luv, vec2(0.0))) && all(lessThan(luv, vec2(1.0)))) {
+		litter = texture(ground_litter, luv).r;
+	}
+	if (litter > 0.0) {
+		float patchy = smoothstep(0.35, 0.75, litter * 0.9 + (fine - 0.5) * 0.9 + (micro - 0.5) * 0.6 * near + (mid - 0.5) * 0.5);
+		vec3 muck = mix(vec3(0.115, 0.09, 0.06), vec3(0.22, 0.18, 0.12), mix(0.5, micro, near));
+		col = mix(col, muck, patchy * mix(0.5, 0.3, road));
+		soil_mix = max(soil_mix, patchy * 0.5 * (1.0 - road));
+	}
 
 	// relevo: a grama e a terra são ásperas, o asfalto é liso
 	vec3 n_world = vec3(0.0, 1.0, 0.0);

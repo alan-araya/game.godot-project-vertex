@@ -45,6 +45,8 @@ func _run() -> void:
 	_test_camera()
 	print("== chuva em espaço de tela ==")
 	_test_rain_streaks()
+	print("== detritos leves: atlas e categorias ==")
+	_test_debris_sprites()
 	print("")
 	print("TESTES: %d verificações, %d falhas -> %s" % [_checks, _failures, "PASSOU" if _failures == 0 else "FALHOU"])
 	quit(0 if _failures == 0 else 1)
@@ -1010,3 +1012,98 @@ func _test_rain_streaks() -> void:
 	rain.update(0.0, 1.0 / 60.0, 0.0, model, cam, wind, SimConfig.CLOUD_BASE, 0.0)
 	_check(rain.gpu[3] == phase, "em pausa a chuva para no ar (a fase não anda)")
 	cam.free()
+
+
+# ---- detritos leves: atlas de sprites e categorias ------------------------------------------
+
+## Lê uma tabela `const <tipo> NOME[n] = <tipo>[](...)` de um shader como lista de números.
+func _shader_table(path: String, table: String) -> PackedFloat64Array:
+	var text := FileAccess.get_file_as_string(path)
+	var out := PackedFloat64Array()
+	var at := text.find(table + "[")
+	if at < 0:
+		return out
+	var open := text.find("](", at)
+	var close := text.find(");", open)
+	var body := text.substr(open + 2, close - open - 2).replace("vec4(", "").replace(")", "")
+	for tok in body.split(",", false):
+		var t := tok.strip_edges()
+		if not t.is_empty():
+			out.append(t.to_float())
+	return out
+
+
+func _test_debris_sprites() -> void:
+	var cells: Array = DebrisSprites.CELLS
+	_check(cells.size() == DebrisSprites.COLS * DebrisSprites.ROWS, "atlas 8 × 4: %d células na tabela" % cells.size())
+	_check(DebrisSprites.POOL.size() == DebrisSprites.CAT_COUNT, "uma lista de células por categoria (%d)" % DebrisSprites.POOL.size())
+	var ok := true
+	for pool: Array in DebrisSprites.POOL:
+		ok = ok and pool.size() == DebrisSprites.POOL_SIZE
+		for c: int in pool:
+			ok = ok and c >= 0 and c < cells.size()
+	_check(ok, "cada categoria sorteia entre 8 células válidas")
+	# código da categoria no alpha da cor do evento e da célula no da partícula: ida e volta
+	var round_trip := true
+	for cat in DebrisSprites.CAT_COUNT:
+		round_trip = round_trip and DebrisSprites.decode(DebrisSprites.code(cat)) == cat
+	for cell in cells.size():
+		for leafy in [false, true]:
+			var a := DebrisSprites.cell_code(cell, leafy)
+			round_trip = round_trip and DebrisSprites.cell_of(a) == cell and (a >= 0.5) == leafy and a <= 1.0
+	_check(round_trip, "categoria e célula sobrevivem ao alpha da cor (ida e volta)")
+	# tamanhos plausíveis por família (m): folha 5-12 cm, lasca 10-60, telha 20-35, papel/isolante 10-40
+	var families := {"folha_": [0.05, 0.12], "lasca": [0.1, 0.6], "farpas": [0.1, 0.6], "tabua": [0.1, 0.6],
+		"telha_aba": [0.2, 0.35], "telha_tira": [0.2, 0.35], "papel": [0.1, 0.4], "isolante": [0.1, 0.4]}
+	var sizes := true
+	for row: Array in cells:
+		for prefix: String in families:
+			if str(row[0]).begins_with(prefix):
+				var r: Array = families[prefix]
+				sizes = sizes and float(row[2]) >= float(r[0]) - 1e-6 and float(row[3]) <= float(r[1]) + 1e-6 and float(row[2]) < float(row[3])
+	_check(sizes, "tamanhos por família dentro do pedido (folha 5-12 cm, lasca 10-60, telha 20-35, papel 10-40)")
+	var leaves_ok := true
+	for c: int in DebrisSprites.POOL[DebrisSprites.Cat.LEAF]:
+		leaves_ok = leaves_ok and str(cells[c][0]).begins_with("folha")
+	for c: int in DebrisSprites.POOL[DebrisSprites.Cat.GLASS]:
+		leaves_ok = leaves_ok and str(cells[c][0]).begins_with("caco")
+	for c: int in DebrisSprites.POOL[DebrisSprites.Cat.ROOF]:
+		leaves_ok = leaves_ok and (str(cells[c][0]).begins_with("telha") or str(cells[c][0]).contains("tabua"))
+	_check(leaves_ok, "folha só sorteia folha, vidro só caco, telhado telha (e um pouco do deck)")
+	var kinds := true
+	for kind in Piece.Kind.values():
+		var cat := DebrisSprites.category_for_kind(kind)
+		kinds = kinds and cat >= 0 and cat < DebrisSprites.CAT_COUNT
+	_check(kinds and DebrisSprites.category_for_kind(Piece.Kind.ROOF) == DebrisSprites.Cat.ROOF
+		and DebrisSprites.category_for_kind(Piece.Kind.TREE) == DebrisSprites.Cat.LEAF, "todo tipo de peça tem categoria (telhado -> telha, árvore -> folha)")
+	# espelhos: tabelas dos shaders iguais às do GDScript
+	var shape := _shader_table("res://shaders/particles/debris.gdshader", "CELL_SHAPE")
+	var same := shape.size() == cells.size() * 4
+	for i in cells.size():
+		if not same:
+			break
+		same = _near(shape[i * 4], float(cells[i][1]), 1e-4) and _near(shape[i * 4 + 1], float(cells[i][2]), 1e-4) and _near(shape[i * 4 + 2], float(cells[i][3]), 1e-4)
+	_check(same, "CELL_SHAPE de debris.gdshader = proporção e tamanhos de DebrisSprites.CELLS")
+	var pool_s := _shader_table("res://shaders/particles/debris.gdshader", "POOL")
+	var pool_same := pool_s.size() == DebrisSprites.CAT_COUNT * DebrisSprites.POOL_SIZE
+	for cat in DebrisSprites.CAT_COUNT:
+		for k in DebrisSprites.POOL_SIZE:
+			if pool_same:
+				pool_same = int(pool_s[cat * 8 + k]) == int(DebrisSprites.POOL[cat][k])
+	_check(pool_same, "POOL de debris.gdshader = DebrisSprites.POOL")
+	var look := _shader_table("res://shaders/spatial/debris_draw.gdshader", "CELL_LOOK")
+	var look_same := look.size() == cells.size()
+	for i in cells.size():
+		if look_same:
+			look_same = int(look[i]) == int(cells[i][4]) * 8 + int(cells[i][5])
+	_check(look_same, "CELL_LOOK de debris_draw.gdshader = tinta e efeitos de DebrisSprites.CELLS")
+	# o gerador do atlas tem a mesma lista de células (nome, proporção, tinta)
+	var gen := FileAccess.get_file_as_string("res://tools/gen_debris_atlas.py")
+	var gen_same := not gen.is_empty()
+	for row: Array in cells:
+		if gen_same:
+			gen_same = gen.contains("(\"%s\", %.2f, %d)" % [row[0], float(row[1]), int(row[4])])
+	_check(gen_same, "tools/gen_debris_atlas.py tem as mesmas células (nome, proporção, tinta)")
+	var atlas: Texture2D = load(BurstParticles.ATLAS)
+	_check(atlas != null and atlas.get_width() == 1024 and atlas.get_height() == 512, "atlas importado: %s" % ("%dx%d" % [atlas.get_width(), atlas.get_height()] if atlas != null else "falta"))
+

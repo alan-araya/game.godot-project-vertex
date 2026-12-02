@@ -259,7 +259,7 @@ func _shed_covering(s: Structure) -> void:
 		return
 	var p: Piece = roofs[randi() % roofs.size()]
 	var at := p.body.global_transform * Vector3(randf_range(-p.half.x, p.half.x), p.half.y + 0.05, randf_range(-p.half.z, p.half.z))
-	bursts.emit(at, s.last_wind * 0.4 + Vector3(0.0, 3.0, 0.0), p.color.lightened(0.1), 2 + int(chance * 6.0), 0.5)
+	bursts.emit(at, s.last_wind * 0.4 + Vector3(0.0, 3.0, 0.0), p.color.lightened(0.1), 2 + int(chance * 6.0), 0.5, DebrisSprites.Cat.ROOF)
 	shed_events += 1
 
 
@@ -295,9 +295,8 @@ func _shed_branches(s: Structure, falling: bool = false) -> void:
 		if n > 0:
 			t.leaf_carry = float(t.leaf_carry) - n
 			if bursts != null:
-				var leaf_kind := 0.5 if int(t.species) == TreeBuilder.Species.CONIFER else 0.0
-				var c := p.color
-				bursts.emit(crown, s.last_wind * 0.6, Color(c.r, c.g, c.b, leaf_kind), n, crown_r * 0.75)
+				var leaf_kind := DebrisSprites.Cat.NEEDLE if int(t.species) == TreeBuilder.Species.CONIFER else DebrisSprites.Cat.LEAF
+				bursts.emit(crown, s.last_wind * 0.6, p.color, n, crown_r * 0.75, leaf_kind)
 		p.area = float(t.area0) * Fracture.crown_factor(loss, float(t.card_gone))
 	# ---- galhos principais ----
 	var winds: Array = t.limb_winds
@@ -312,7 +311,7 @@ func _shed_branches(s: Structure, falling: bool = false) -> void:
 	if randf() > chance:
 		return
 	var at := crown + Vector3(randf_range(-1.0, 1.0), randf_range(-1.0, 1.0), randf_range(-1.0, 1.0)) * p.half.x
-	bursts.emit(at, s.last_wind * 0.35, Color(0.24, 0.18, 0.13), 2 + int(chance * 6.0), p.half.x * 0.4)
+	bursts.emit(at, s.last_wind * 0.35, Color(0.24, 0.18, 0.13), 2 + int(chance * 6.0), p.half.x * 0.4, DebrisSprites.Cat.TWIG)
 	shed_events += 1
 
 
@@ -342,7 +341,7 @@ func _break_limb(p: Piece, s: Structure, limb: Dictionary) -> void:
 		fragments.append(part)
 	piece_broken.emit(at, Piece.Kind.TREE, Fracture.limb_mass(float(p.tree.mass0), float(limb.wood_share)))
 	if bursts != null:
-		bursts.emit(at, s.last_wind * 0.35, Color(0.62, 0.5, 0.33), 8, 0.6)
+		bursts.emit(at, s.last_wind * 0.35, Color(0.62, 0.5, 0.33), 8, 0.6, DebrisSprites.Cat.WOOD)
 	if log_events:
 		print("GALHO %d de %s em %s com %.1f m/s (%.0f kg%s)" % [int(limb.id), s.name, _where(at), s.last_speed,
 			Fracture.limb_mass(float(p.tree.mass0), float(limb.wood_share)), "" if part != null else ", sem corpo: teto"])
@@ -357,7 +356,7 @@ func _glass_bursts(s: Structure) -> void:
 			for window in p.windows:
 				if is_instance_valid(window):
 					# a maior parte dos cacos cai ali mesmo; o vento leva o resto
-					bursts.emit(window.global_position, s.last_wind * 0.25, GLASS_COLOR, 10, 0.35)
+					bursts.emit(window.global_position, s.last_wind * 0.25, GLASS_COLOR, 10, 0.35, DebrisSprites.Cat.GLASS)
 		if log_events:
 			print("VIDRO %s em %s com %.1f m/s" % [s.name, _where(p.position()), s.last_speed])
 	s.shattered.clear()
@@ -414,7 +413,7 @@ func _on_released(p: Piece) -> void:
 	p.release_tick = _tick
 	var size := p.area
 	if bursts != null:
-		bursts.emit(where, wind * 0.5, p.color, clampi(int(size * 3.0), 4, 28), sqrt(size) * 0.6)
+		bursts.emit(where, wind * 0.5, p.color, clampi(int(size * 3.0), 4, 28), sqrt(size) * 0.6, DebrisSprites.category_for_kind(p.kind))
 	if _puff_budget > 0 and p.kind != Piece.Kind.FENCE:
 		_puff_budget -= 1
 		sim.add_puff(where, clampf(size * 0.06, 0.1, 0.6))
@@ -603,8 +602,8 @@ func _shatter(p: Piece, pos: Vector3, vel: Vector3, dv: float, index: int) -> bo
 		free.append(parts[k])
 	if bursts != null:
 		# lascas da cor da peça e da madeira crua de dentro
-		bursts.emit(pos, vel * 0.5, p.color, clampi(int(p.area * 2.0), 6, 20), sqrt(p.area) * 0.5)
-		bursts.emit(pos, vel * 0.5, Color(0.62, 0.5, 0.33), clampi(int(p.area * 1.5), 4, 14), sqrt(p.area) * 0.4)
+		bursts.emit(pos, vel * 0.5, p.color, clampi(int(p.area * 2.0), 6, 20), sqrt(p.area) * 0.5, DebrisSprites.category_for_kind(p.kind))
+		bursts.emit(pos, vel * 0.5, Color(0.62, 0.5, 0.33), clampi(int(p.area * 1.5), 4, 14), sqrt(p.area) * 0.4, DebrisSprites.Cat.WOOD)
 	if _puff_budget > 0 and pos.y < 4.0:
 		_puff_budget -= 1
 		sim.add_puff(pos, clampf(p.area * 0.04, 0.08, 0.4))
@@ -681,7 +680,7 @@ func _missile(p: Piece, pos: Vector3, before: Vector3, push: Vector3, dv: float,
 			p.mass, speed, dv, Fracture.impact_energy(p.mass, dv, speed) / 1000.0, _where(pos), target.kind, target_s.name,
 			damage * 100.0, target.health * 100.0, " -> soltou %d" % released.size() if not released.is_empty() else ""])
 	if bursts != null:
-		bursts.emit(pos, before * 0.2, target.color, clampi(int(damage * 20.0), 3, 16), 0.5)
+		bursts.emit(pos, before * 0.2, target.color, clampi(int(damage * 20.0), 3, 16), 0.5, DebrisSprites.category_for_kind(target.kind))
 	if not released.is_empty():
 		missile_releases += released.size()
 		_release_all(target_s, released)

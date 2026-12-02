@@ -30,7 +30,7 @@ de `scripts/main.gd`).
   solver medidos na partida, ~0,2 s) e o governador de qualidade fica ligado. **Para medir ou comparar,
   passe sempre `--q=high`** (ou outro): isso desliga os dois. `--governor=0|1` força o governador e
   `--governor-test=40` o faz descer os 4 degraus como se o fps fosse 40.
-- **Testes sem GPU** (modelo do vórtice, cargas de vento, falha progressiva, regras de quebra, atmosfera, câmera, chuva, perfis de pós-processamento, folhas e galhos das árvores; 146 verificações):
+- **Testes sem GPU** (modelo do vórtice, cargas de vento, falha progressiva, regras de quebra, atmosfera, câmera, chuva, perfis de pós-processamento, folhas e galhos das árvores; 158 verificações):
   `godot --headless --path . --script tools/run_tests.gd` · sai com código 0 se passou.
   Não há como rodar um teste só: comente as chamadas em `_run()`.
 - **Autoteste da GPU** (solver contra o modelo analítico, tornado parado, sem vilarejo):
@@ -69,6 +69,11 @@ de `scripts/main.gd`).
   `--lightning-at=S[,graus,m]` e `--lightning-hold=S` (raio forçado e seguro aceso, para screenshot),
   `--menu-test=ef|hurricane,N,preset` ("clica" em começar depois de 2 s: testa os dois caminhos da
   tela inicial), `--panel-test` (mexe nos sliders por código e imprime o resultado).
+- **Atlas dos detritos leves**: `python tools/gen_debris_atlas.py --preview` refaz
+  `assets/textures/debris_atlas.png` (8 × 4 células de 128 px, Pillow + NumPy, semente fixa) e a prévia
+  `docs/media/sujeira-atlas.png`; depois `godot --path . --headless --import`. O `.import` do atlas é
+  VRAM com mipmaps e `preserve_alpha_test_coverage` (se o arquivo sumir, o Godot o recria sem mipmaps:
+  acerte à mão).
 - **Áudio**: `python tools/gen_audio.py` refaz os 20 `.wav` de `assets/audio/` e imprime pico, RMS e
   espectro de cada um (reimporte depois). `--audio-dump=<wav>` grava a saída do Master (funciona com
   `--mute`) e `python tools/check_audio_dump.py <wav>` confere pico, RMS, clipping e faixas por
@@ -153,6 +158,19 @@ TornadoModel (CPU)  ──parâmetros──▶  WindSim (GPU, 60 passos/s)  ─�
   camada de nuvem por `deck_sun()`, ambiente vindo do horizonte); a `shadow_tex` do solver só entra
   para a poeira (canal b) e para a cena. A névoa de distância é `atmosphere()` em
   `inc/volume_common.glslinc`, aplicada na composição à cena e ao céu. Partículas (`debris.gdshader`) e materiais (`ground`, `tree`, `bark`) amostram `wind_vel`.
+- **Detritos leves (`scripts/fx/`, dez/2026)**. Dois `GPUParticles3D` com o mesmo par de shaders: a
+  poeira (`DustParticles`, nasce no chão onde o vento passa do limiar) e os eventos (`BurstParticles`:
+  peça que se solta, quebra, vidro, telha, folhas, raminhos). Cada partícula é um retângulo com uma
+  célula do atlas (`assets/textures/debris_atlas.png`). O emissor passa a **categoria**
+  (`DebrisSprites.Cat`: folha, agulha, madeira, graveto, telhado, parede, interior, pintado, vidro,
+  chão, alvenaria, objeto) no alpha da cor do evento; `debris.gdshader` sorteia uma das 8 células da
+  categoria (`POOL`), põe a proporção e o comprimento da célula (`CELL_SHAPE`, de 4 cm a 60 cm) e grava a
+  célula no alpha da cor da partícula; `debris_draw.gdshader` tinge (`CELL_LOOK`: nada, tudo, ou só o
+  cinza do sprite), faz o verso, a translucidez da folha, o brilho do vidro e do molhado e a sombra do
+  volume. No chão a partícula **deita** (assenta em ~0,1 s), a vida corre a 1/10 (eventos) ou 1/12
+  (60% da poeira) e o desenho encosta o canto mais baixo a 1,2–2,2 cm do chão. O **rastro**
+  (`GroundLitter`) é um mapa 64 × 64 do maior vento a 2 m (sonda, 4 linhas por frame), lido pelo
+  `ground.gdshader` (uniform global `ground_litter`) para sujar a grama e o asfalto.
 - **Materiais da cena (`shaders/spatial/`)**. Tudo procedural, sem textura em disco (só as árvores modelo usam as do `assets/trees`): `siding` (ripas),
   `shingles` (telha), `masonry` (concreto e tijolo), `wood` (cerca, poste, caixote), `opening` (janela e
   porta numa caixa só), `paint` (cor lisa), `ground`, `tree` + `bark`. Todos incluem
@@ -443,3 +461,19 @@ levantamento bruto (6 arquivos, com fontes e o que não foi confirmado). `docs/R
     (`Fracture.setup_tree_loss`, em `Village._tree`). Mexeu em `LEAF_DRAG_SHARE`, na curva da desfolha
     ou nos galhos: confira que a carga `V²·fator` ainda cresce com o vento (há teste) e o dano agregado.
     Os sorteios de folha e galho usam um gerador próprio semeado pela posição (armadilha 14).
+58. **Tabelas dos detritos leves são espelhos manuais** (como os blocos de parâmetros): `DebrisSprites.CELLS`
+    e `POOL` ↔ `CELL_SHAPE` e `POOL` em `debris.gdshader` ↔ `CELL_LOOK` em `debris_draw.gdshader` ↔
+    `CELLS` em `tools/gen_debris_atlas.py`. O teste confere os quatro (lê os shaders e o script como
+    texto). A ordem das células é a do atlas: mudou uma, regere o atlas, reimporte e rode os testes.
+    Alpha da cor do evento = `(cat + 0,5) / 16`; da partícula = `(célula + 0,5) / 64 (+ 0,5 se cai como
+    folha)`. O tau de folha (0,12–0,2 s) é só das categorias folha e agulha **dos eventos**: a folha da
+    poeira cai como terra (era assim antes, e mudar isso mudaria a física das partículas).
+59. **Partícula no chão não usa o estado do voo.** A posição física continua presa a 4 cm e o vento rasteiro
+    pode arrastá-la; quem deita, encosta e retarda a vida é a orientação e o desenho. Evento novo pode
+    reaproveitar partícula pousada (a faixa de índices é um anel); poeira pousada só dá lugar a uma nova
+    a 0,08 tentativa/s. Tamanho mínimo na tela (`MIN_PX` = 1,8 px, até 6×) em `debris_draw.gdshader`:
+    sem ele o detrito de 5 cm some de longe e a nuvem de detritos fica rala.
+60. **Caminho com espaço sem aspas quebra o Godot de console.** `D:\Godot Global\...` sem aspas numa linha
+    de comando cria um arquivo `D:\Godot`, e daí o `Godot_v4.8-beta3_win64_console.exe` falha com
+    `CreateProcess failed, error 193`. Ponha sempre aspas nos caminhos (`--shot="D:/Godot Global/..."`);
+    se o erro aparecer, procure `/d/Godot` e mova-o para fora.

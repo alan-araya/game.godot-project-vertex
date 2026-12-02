@@ -74,6 +74,8 @@ var kit: GpuKit
 var model: TornadoModel
 var sim: WindSim
 var probe: WindProbe
+## rastro de sujeira no chão (ground.gdshader, uniform global ground_litter)
+var litter: GroundLitter
 var obstacles: ObstacleMap
 var volume: WindVolumeEffect
 var world: WorldEnv
@@ -262,6 +264,8 @@ func _ready() -> void:
 	_shadow_texture = GpuKit.as_texture_3d(sim.shadow_tex)
 	RenderingServer.global_shader_parameter_set(&"wind_shadow", _shadow_texture.get_rid())
 	RenderingServer.global_shader_parameter_set(&"wind_sun_dir", SimConfig.SUN_DIR.normalized())
+	litter = GroundLitter.new()
+	RenderingServer.global_shader_parameter_set(&"ground_litter", litter.texture.get_rid())
 
 	# ---- mundo ---------------------------------------------------------------
 	world = WorldEnv.new()
@@ -389,7 +393,7 @@ func _exit_tree() -> void:
 	if sound != null:
 		sound.finish()
 	RenderingServer.global_shader_parameter_set(&"rain_wet", 0.0)
-	for key: StringName in [&"wind_vel", &"wind_noise", &"wind_shadow"]:
+	for key: StringName in [&"wind_vel", &"wind_noise", &"wind_shadow", &"ground_litter"]:
 		RenderingServer.global_shader_parameter_set(key, RID())
 	if _shadow_texture != null:
 		_shadow_texture.texture_rd_rid = RID()
@@ -531,6 +535,7 @@ func _on_start(kind: String, level: int, quality_name: String) -> void:
 	model.intensity = 0.0
 	if village != null and debris.released_total > 0:
 		village.rebuild()
+		litter.clear()
 	_apply_camera_arg(str(args.get("cam", "wide")))
 	panel.refresh()
 
@@ -761,6 +766,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		KEY_R:
 			if village != null:
 				village.rebuild()
+				litter.clear()
 		KEY_P:
 			_still = not _still
 			if _still:
@@ -849,6 +855,7 @@ func _process(delta: float) -> void:
 		RenderingServer.call_on_render_thread(sim.after_steps_gpu)
 		if _frames % 3 == 0 and not args.has("no-probe"):
 			RenderingServer.call_on_render_thread(probe.request_gpu)
+		litter.update(probe)
 	debris.time_scale = 0.0 if paused else time_scale
 
 	if menu != null and args.has("menu-test") and not _menu_test_done and _clock > 2.0:

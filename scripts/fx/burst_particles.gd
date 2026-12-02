@@ -25,17 +25,17 @@ static func make_process_material(burst: int, count: int) -> ShaderMaterial:
 	return m
 
 
-## Sprites das folhas que voam (recortados do atlas dos modelos de árvore por
-## tools/blender/prep_tree.py): duas folhas de carvalho e um raminho de junípero.
-const LEAF_SPRITES := "res://assets/trees/leaf_sprites.png"
+## Atlas dos detritos (folhas, lascas, telha, revestimento, papel, vidro, terra...), gerado
+## por tools/gen_debris_atlas.py. As células e as categorias estão em DebrisSprites.
+const ATLAS := "res://assets/textures/debris_atlas.png"
 
 
 static func make_quad() -> QuadMesh:
 	var draw := ShaderMaterial.new()
 	draw.shader = DRAW_SHADER
-	if ResourceLoader.exists(LEAF_SPRITES):
-		draw.set_shader_parameter("leaf_sprites", load(LEAF_SPRITES))
-		draw.set_shader_parameter("has_sprites", true)
+	if ResourceLoader.exists(ATLAS):
+		draw.set_shader_parameter("atlas", load(ATLAS))
+		draw.set_shader_parameter("has_atlas", true)
 	var quad := QuadMesh.new()
 	quad.size = Vector2.ONE
 	quad.material = draw
@@ -70,9 +70,11 @@ static func bind_wind(p: GPUParticles3D, vel: Texture3DRD) -> void:
 	(p.process_material as ShaderMaterial).set_shader_parameter("vel_tex", vel)
 
 
-func emit(position: Vector3, velocity: Vector3, color: Color, count: int, radius: float) -> void:
+## `color` tinge o que a célula deixa tingir (tinta, telha, folha verde); `cat` é a categoria
+## (DebrisSprites.Cat), que escolhe as formas.
+func emit(position: Vector3, velocity: Vector3, color: Color, count: int, radius: float, cat: int) -> void:
 	if _queue.size() < 64:
-		_queue.append({"pos": position, "vel": velocity, "color": color, "count": count, "radius": radius})
+		_queue.append({"pos": position, "vel": velocity, "color": DebrisSprites.color(color, cat), "count": count, "radius": radius})
 
 
 func update(sim_dt: float) -> void:
@@ -95,7 +97,7 @@ func update(sim_dt: float) -> void:
 			var c: Color = e.color
 			pos.append(Vector4(p.x, p.y, p.z, e.radius))
 			vel.append(Vector4(v.x, v.y, v.z, 0.0))
-			# alpha: 1 = lasca de cor lisa · 0 = folha larga · 0,5 = raminho de agulha
+			# alpha: categoria (DebrisSprites.code)
 			col.append(Vector4(c.r, c.g, c.b, c.a))
 			ranges.append(Vector2i(_cursor, e.count))
 			_cursor = (_cursor + int(e.count)) % amount

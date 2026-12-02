@@ -343,6 +343,34 @@ grosso, sem normal map no carvalho); o galho que sai deixa a junta aberta no tro
 visão próxima (não há tampa); o toco usa o corte por plano e a coroa de lascas de antes; só galhos
 principais viram corpo (os raminhos continuam partícula); nenhuma folha recebe sombra.
 
+### Sujeira do chão e detritos leves com forma · feita em 02/12/2026
+
+Imagens: [antes, de perto](media/sujeira-antes-perto.png), [depois, de perto](media/sujeira-perto.png),
+[rua](media/sujeira-rua.png), [no ar](media/sujeira-no-ar.png), [vilarejo depois da passagem](media/sujeira-depois.png),
+[atlas](media/sujeira-atlas.png).
+
+- **Atlas** de 8 × 4 células de 128 px gerado em código (`tools/gen_debris_atlas.py`): folhas verdes
+  (cinza, pintadas pela copa) e secas, raminho de agulha, lascas, tábuas, gravetos, casca, tábua pintada,
+  telha asfáltica, revestimento, isolante, papel, plástico, cacos de vidro, torrões, palha, capim,
+  cascalho e alvenaria. Substitui o recorte de `leaf_sprites.png` (uma das folhas de carvalho era quase preta).
+- **Categoria por evento** (`DebrisSprites`): telha sai do telhado, revestimento e isolante da parede,
+  madeira crua da quebra e do galho, cacos da janela, folha ou agulha da copa; a poeira do chão sorteia
+  terra, cascalho, palha, capim e folha. Proporção e tamanho pela célula (folha 5–12 cm, lasca 10–60,
+  telha 20–35, papel 10–40, torrão 6–20). A física do voo não mudou.
+- **Luz**: verso com outro tom, folha translúcida contra o sol, brilho no vidro, no plástico e no molhado,
+  sombra do volume na luz direta e no céu.
+- **No chão** a partícula deita, encosta (canto mais baixo a 1,2–2,2 cm) e fica ~10× mais (eventos) ou
+  ~12× (60% da poeira); **rastro** de sujeira no chão pelo maior vento a 2 m (`GroundLitter`, 64 × 64).
+- **Custo** (EF3, `high`, câmera `street`, 4 execuções alternadas de 38 s): render de GPU 5,29 → 5,37 ms,
+  fps do intervalo 118,8 → 117,4, `cena` 1,27 → 1,24 ms: dentro do ruído.
+- **Testes**: 146 → 158 verificações.
+
+Ficou devendo: o detrito de perto é um cartão plano (sem espessura real, a tábua quebrada não tem
+canto); as células são poucas por categoria e repetem num chão muito coberto; o rastro é por texel de
+4 m e só sobe (não lava com a chuva nem é apagado por outra passagem); a folha da poeira cai como
+terra (o tau de folha é só dos eventos, de propósito); as tábuas pintadas mostram madeira crua no verso
+mesmo quando a peça era de alvenaria (não há verso por categoria).
+
 ## Imagem e som
 
 - Modelos melhores de carro e de móveis (Blender ou TextureCraft): o carro ganhou uma malha simples
