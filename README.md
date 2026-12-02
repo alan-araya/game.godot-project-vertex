@@ -29,10 +29,13 @@ Laptop, com a simulação a 60 passos por segundo. O que ficou de fora está [no
 - **Detritos com aerodinâmica de placa**: força normal por face, autorrotação, Magnus e decolagem do
   chão. Um carro de 1500 kg desliza com ~49 m/s e só decola com ~88 m/s, como nos ensaios publicados.
   A peça solta que bate forte vira tábuas; a árvore solta tem o arrasto de copa porosa do HWIND.
-- **Atmosfera**: chuva e granizo carregados pelo mesmo campo de vento (gota a 6–9 m/s, pedra a
-  15–25 m/s), chão que molha, relâmpago com raio ramificado e trovão atrasado pela distância, cabos
+- **Câmera de voo livre**: voa como um drone (WASD, mouse), atravessa o funil, entra no núcleo com
+  uma tecla e pega carona no tornado; a órbita continua no botão esquerdo.
+- **Atmosfera**: chuva e granizo sem partículas (riscos em espaço de tela, inclinados pelo vento no
+  ponto da câmera: quase horizontais no furacão), chão que molha, relâmpago com raio ramificado e
+  trovão atrasado pela distância, cabos
   em catenária que balançam e arrebentam, e som sintetizado em código (rugido, vento, chuva, madeira).
-- **Testado**: 107 verificações da física sem GPU e um autoteste que compara o solver da GPU com o
+- **Testado**: 128 verificações da física sem GPU e um autoteste que compara o solver da GPU com o
   modelo analítico (erro médio do perfil tangencial: 5,5%).
 
 Fórmulas, fontes e resultados dos testes: [docs/FISICA.md](docs/FISICA.md).
@@ -128,6 +131,8 @@ Com opções (depois de `--`):
 | `--detail=1\|2` | casas em paredes inteiras (1) ou em painéis de ~2,7 m (2, padrão) |
 | `--still --at=x,z` | tornado parado num ponto |
 | `--cam=wide\|street\|chase\|top\|cinema\|close` | câmera inicial |
+| `--cam-at=x,y,z --cam-to=x,y,z` | câmera inicial numa posição, olhando para um ponto |
+| `--cam-speed=X`, `--cam-sens=X` | velocidade base do voo (m/s, padrão 24) e sensibilidade do olhar (rad/pixel, padrão 0,0022) |
 | `--time-scale=0.25` | câmera lenta |
 | `--seed=N` | outro vilarejo |
 | `--menu` / `--no-menu` | força ou dispensa a tela inicial |
@@ -146,7 +151,7 @@ medidos em ~0,2 s, confirmam ou corrigem (o passo tem de caber em 7,5 ms). Em ex
 a física e avisa no canto do HUD:
 
 1. raymarch a 80% da resolução e dos passos;
-2. metade das partículas de poeira e de chuva desenhadas;
+2. metade das partículas de poeira desenhadas;
 3. sombras do sol até 200 m, atlas de 2048;
 4. raymarch a 60%, um quarto das partículas, sombras até 140 m, sem oclusão de ambiente.
 
@@ -161,8 +166,17 @@ outro preset na tela inicial, nada disso age.
 | `T` / `U` | tornado / furacão |
 | setas | dirigir o tornado |
 | `P` | parar ou soltar o tornado |
-| mouse, roda, botão direito | girar, aproximar, deslocar a câmera |
-| `F` / `C` | seguir o tornado / câmera automática |
+| `W` `A` `S` `D` | voar: frente, esquerda, trás, direita (na direção do olhar) |
+| `Q` / `E` | descer / subir |
+| `Shift`, `Ctrl` | voar 4 vezes mais rápido / 4 vezes mais devagar |
+| roda do mouse | velocidade base do voo (1 a 400 m/s; aparece no HUD) |
+| botão direito segurado | olhar em volta (o mouse fica capturado até soltar) |
+| botão esquerdo arrastando | orbitar em volta do ponto olhado (o tornado, se estiver na mira; senão o chão); com ele segurado, a roda aproxima e afasta |
+| botão do meio arrastando | deslocar a câmera de lado |
+| `N` / `V` | entrar no núcleo do tornado (no eixo, a 15 m do chão, olhando para cima) / sair para a vista larga dele |
+| `F1` a `F4` (ou 1 a 4 do teclado numérico) | vistas: vilarejo, rua, de cima, perseguição |
+| `F` | acompanhar o tornado: a câmera pega carona na translação dele e continua livre |
+| `C` | câmera automática (órbita); qualquer comando manual a larga, sem pulo |
 | espaço, `[` `]` | pausa, câmera lenta |
 | `R` | refazer o vilarejo |
 | `G` | painel de ajustes ao vivo (sliders do modelo, do solver, da imagem, da chuva e do som) |
@@ -230,8 +244,13 @@ Dito sem enfeite. O detalhe de cada item está no [roadmap](docs/ROADMAP.md) e n
 - **A árvore solta é uma caixa** com arrasto de copa: para a 20–40 m de onde caiu, mas não deita os
   galhos nem se enrosca nas casas.
 - **Carro, móveis e lixeiras são formas mínimas** geradas em código: o carro não perde roda nem vidro.
-- **A chuva atravessa telhados**, o granizo não causa dano, o raio não procura o ponto mais alto e os
+- **A chuva é um efeito de tela**: some atrás das paredes e, com a câmera debaixo de um teto, as camadas
+  de perto não são desenhadas (um raio de física para cima), mas pela janela ela não entra; todos os riscos têm a direção do vento no ponto da câmera;
+  não espirra no chão. O granizo não quica nem causa dano, o raio não procura o ponto mais alto e os
   cabos não têm tração.
+- **Dentro do funil não há estrutura**: a nuvem condensada é homogênea. Com a câmera lá dentro o
+  volume é desenhado com 30% da densidade para dar para ver os detritos e a parede iluminada; olhando
+  para cima ainda é quase só cinza. A câmera atravessa casas e árvores (só o chão a segura).
 - **O painel de ajustes não salva** e a tela inicial não escolhe semente.
 - **Qualidade automática testada numa GPU só.** A tabela de palpites por nome é estimativa, o Godot não
   informa a memória de vídeo e o governador só desce, não volta a subir.
@@ -245,7 +264,8 @@ Dito sem enfeite. O detalhe de cada item está no [roadmap](docs/ROADMAP.md) e n
 scripts/core/     base de compute (GpuKit), presets, qualidade automática
 scripts/wind/     modelo do vórtice, solver, sonda GPU→CPU, raymarch
 scripts/world/    peças, estruturas, cargas de vento, detritos, quebra, vilarejo, árvores, carro
-scripts/fx/       partículas na GPU (detritos, chuva, granizo) e o raio
+scripts/fx/       partículas na GPU (detritos), a chuva e o granizo (sem partículas) e o raio
+scripts/scene/    câmera de voo livre, céu e luz
 scripts/audio/    mixagem do som
 scripts/ui/       HUD, painel de ajustes, tela inicial
 shaders/compute/  solver e raymarch (GLSL)

@@ -12,6 +12,9 @@ var _wind: Label
 var _damage: Label
 var _perf: Label
 var _notice: Label
+## aviso passageiro no meio de baixo da tela (velocidade da câmera, vista escolhida)
+var _note: Label
+var _note_left := 0.0
 var _mono: Font
 var _clock := 0.0
 
@@ -62,16 +65,43 @@ func setup(quality: Dictionary, grid: Vector3i, gpu_name: String) -> void:
 	right.add_child(_notice)
 
 	var help := _label(
-		"0-5 classe EF / categoria · T tornado · U furacão · setas dirigem o tornado · P parar/andar\n"
-		+ "mouse gira · roda aproxima · botão direito desloca · F seguir · C câmera automática\n"
+		"CÂMERA  W A S D voa · Q desce · E sobe · Shift ×4 · Ctrl ×¼ · roda: velocidade · botão direito: olhar · botão esquerdo: orbitar (com a roda aproxima) · botão do meio: deslocar\n"
+		+ "N entra no núcleo · V sai para a vista larga · F1 vilarejo · F2 rua · F3 de cima · F4 perseguição · F acompanha o tornado · C câmera automática\n"
+		+ "0-5 classe EF / categoria · T tornado · U furacão · setas dirigem o tornado · P parar/andar\n"
 		+ "espaço pausa · [ ] câmera lenta · R refaz o vilarejo · G ajustes ao vivo · M som · H esconde o painel · Esc sai", 11, DIM)
 	help.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
-	help.position = Vector2(28, -74)
+	help.position = Vector2(28, -92)
 	add_child(help)
+
+	_note = _label("", 15, ACCENT)
+	_note.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
+	_note.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	_note.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_note.position.y = -136
+	_note.visible = false
+	add_child(_note)
 
 
 func set_notice(text: String) -> void:
 	_notice.text = text
+
+
+## Aviso passageiro (some sozinho): velocidade da câmera, vista escolhida.
+func note(text: String, seconds: float = 1.8) -> void:
+	if _note == null:
+		return
+	_note.text = text
+	_note.modulate.a = 1.0
+	_note.visible = true
+	_note_left = seconds
+
+
+func _process(delta: float) -> void:
+	if _note_left > 0.0:
+		_note_left -= delta
+		_note.modulate.a = clampf(_note_left / 0.4, 0.0, 1.0)
+		if _note_left <= 0.0:
+			_note.visible = false
 
 
 func _label(text: String, size: int, color: Color, font: Font = null) -> Label:

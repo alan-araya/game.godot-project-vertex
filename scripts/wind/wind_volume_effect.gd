@@ -6,13 +6,15 @@ extends CompositorEffect
 ##   1. volume_march      raio por pixel numa textura reduzida (lê a profundidade deste frame)
 ##   2. volume_resolve    mistura com o histórico (ping-pong entre dois alvos)
 ##   3. volume_scene_copy cópia da cor da cena
-##   4. volume_composite  fundo × transmissão + luz do volume, vinheta, grão
+##   4. volume_composite  fundo × transmissão + luz do volume, chuva e granizo (riscos em
+##                        espaço de tela, sem partículas), vinheta, grão
 
 ## Ajustes expostos no painel: [chave, rótulo, mínimo, máximo]
 const TUNABLES: Array = [
 	["dens_gain", "opacidade do volume", 0.0, 4.0], ["deck_density", "camada de nuvem (1/m)", 0.0, 0.03],
 	["sun", "luz do sol", 0.0, 8.0], ["sky", "luz do céu", 0.0, 4.0], ["history", "filtro temporal", 0.0, 0.9],
 	["vignette", "vinheta", 0.0, 1.5], ["grain", "grão", 0.0, 0.1],
+	["inside_clear", "densidade com a câmera dentro do funil", 0.05, 1.0],
 ]
 
 var look: Dictionary = {
@@ -23,6 +25,9 @@ var look: Dictionary = {
 	"history": 0.6,
 	"vignette": 0.45,
 	"grain": 0.02,
+	# Ajuda de visualização, não física: com a câmera dentro do funil condensado o volume
+	# inteiro é desenhado com esta fração da densidade (1 = sem ajuda: neblina fechada).
+	"inside_clear": 0.3,
 }
 var sun_color := Color(1.0, 0.86, 0.68)
 var sky_color := Color(0.42, 0.47, 0.5)
@@ -33,6 +38,11 @@ var flash_dir := Vector3(0.0, 1.0, 0.0)
 var post_time := 0.0
 var cam_near := 0.1
 var cam_far := 3000.0
+## multiplicador da densidade neste frame (interior_gain; o main atualiza com a câmera)
+var interior := 1.0
+## chuva em espaço de tela: os 5 vec4 `rain_*` do bloco VolumeParams, montados por Rain
+## na thread principal (um vetor novo por frame; a thread de render só lê). Zeros = sem chuva.
+var rain := PackedFloat32Array([0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
 
 var sim: WindSim
 var kit: GpuKit
@@ -72,7 +82,7 @@ func setup(p_sim: WindSim, quality: Dictionary) -> void:
 	render_scale = quality.scale
 	max_width = quality.max_width
 	var zero := PackedFloat32Array()
-	zero.resize(17 * 4)
+	zero.resize(22 * 4)
 	zero.fill(0.0)
 	_params = kit.uniform_buffer(zero.to_byte_array())
 
@@ -90,6 +100,20 @@ func sync_model(m: TornadoModel) -> void:
 		m.center.x, 0.0, m.center.z, m.core_radius,
 		m.vmax, m.widen, m.tilt.x, m.tilt.y,
 		m.intensity, float(m.subvortices), m.sub_phase, m.sub_orbit, m.sub_strength, float(m.mode)])
+
+
+## Multiplicador da densidade para uma câmera em `cam`: 1 fora do funil condensado,
+## `inside_clear` bem dentro dele, com a passagem suave ao atravessar a parede. O funil
+## condensado é neblina homogênea: sem isto, de dentro só se vê cinza. É uma muleta até
+## as nuvens terem estrutura por dentro (núcleo oco, parede com detalhe).
+static func interior_gain(cam: Vector3, m: TornadoModel, cloud_base: float, inside_clear: float) -> float:
+	if m.mode != 0 or inside_clear >= 1.0:
+		return 1.0
+	var funnel := m.funnel_radius(cam.y, cloud_base)
+	if funnel <= 0.0:
+		return 1.0
+	var r := Vector2(cam.x - m.center.x, cam.z - m.center.z).length()
+	return lerpf(inside_clear, 1.0, smoothstep(funnel * 0.75, funnel * 1.25 + 3.0, r))
 
 
 func dispose() -> void:
@@ -133,6 +157,7 @@ func _render_callback(_effect_callback_type: int, render_data: RenderData) -> vo
 	kit.rd.capture_timestamp("wind:resolve")
 	kit.run(_resolve[i])
 	kit.run(_copy)
+	kit.rd.capture_timestamp("wind:composite")
 	kit.run(_composite[i])
 	kit.rd.capture_timestamp("wind:volume_end")
 	_frame += 1
@@ -189,7 +214,7 @@ func _rebuild(full: Vector2i, color: RID, depth: RID) -> void:
 		var prev := _history[1 - i]
 		_resolve.append(kit.make_pass("volume_resolve", [GpuKit.ubo(_params), GpuKit.tex(near, _raw), GpuKit.tex(near, prev), GpuKit.img(out)], vol_groups))
 		_composite.append(kit.make_pass("volume_composite", [
-			GpuKit.ubo(_params), GpuKit.tex(near, _scene_copy), GpuKit.tex(lin, out), GpuKit.img(color)], full_groups))
+			GpuKit.ubo(_params), GpuKit.tex(near, _scene_copy), GpuKit.tex(lin, out), GpuKit.img(color), GpuKit.tex(near, depth)], full_groups))
 
 
 ## Espelho do bloco VolumeParams de inc/volume_common.glslinc (std140, só vec4).
@@ -216,11 +241,16 @@ func _pack_params(scene_data: RenderSceneData, full: Vector2i) -> PackedByteArra
 		sky_color.r, sky_color.g, sky_color.b, look.history,
 		m[0], m[1], m[2], m[3],
 		m[4], m[5], m[6], m[7],
-		look.dens_gain, look.deck_density, post_time, m[8],
+		look.dens_gain * interior, look.deck_density, post_time, m[8],
 		float(volume_size.x), float(volume_size.y), float(full.x), float(full.y),
 		fog_color.r, fog_color.g, fog_color.b, SimConfig.RENDER_RADIUS,
 		m[9], m[10], m[11], m[12],
 		look.vignette, look.grain, flash, m[13],
 		flash_dir.x, flash_dir.y, flash_dir.z, 0.0,
 	])
+	var r := rain
+	if r.size() == 20:
+		f.append_array(r)
+	else:
+		f.resize(22 * 4)
 	return f.to_byte_array()

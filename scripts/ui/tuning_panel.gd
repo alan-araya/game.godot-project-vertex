@@ -107,7 +107,7 @@ func setup(main: Node) -> void:
 
 	_section("ATMOSFERA E SOM")
 	if _main.rain != null:
-		var rain: RainParticles = _main.rain
+		var rain: Rain = _main.rain
 		_row("chuva", "×", 0.0, 1.5, func() -> float: return rain.rain_gain, func(v: float) -> void: rain.rain_gain = v)
 		_row("granizo", "", -0.05, 1.0, func() -> float: return maxf(rain.hail_override, -0.05),
 			func(v: float) -> void: rain.hail_override = v if v >= 0.0 else -1.0, 0.0,

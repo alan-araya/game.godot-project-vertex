@@ -39,6 +39,10 @@ func _run() -> void:
 	_test_atmosphere()
 	print("== qualidade automática (fase 5) ==")
 	_test_auto_quality()
+	print("== câmera de voo livre ==")
+	_test_camera()
+	print("== chuva em espaço de tela ==")
+	_test_rain_streaks()
 	print("")
 	print("TESTES: %d verificações, %d falhas -> %s" % [_checks, _failures, "PASSOU" if _failures == 0 else "FALHOU"])
 	quit(0 if _failures == 0 else 1)
@@ -627,20 +631,19 @@ func _test_atmosphere() -> void:
 	_check(length > straight * 1.05 and length < straight * 2.0, "raio: o canal quebrado mede %.0f m para %.0f m em linha reta (entre 1,05 e 2 vezes)" % [length, straight])
 
 	# chuva: fundo fraco longe do tornado, cheia em volta dele e no furacão
-	var rain := RainParticles.new()
+	var rain := Rain.new()
 	var model := TornadoModel.new()
 	model.apply_ef(3)
 	model.center = Vector3.ZERO
 	model.intensity = 1.0
 	var far := rain.rate_at(Vector3(900.0, 0.0, 0.0), model)
 	var near := rain.rate_at(Vector3(20.0, 0.0, 0.0), model)
-	_check(_near(far, RainParticles.TORNADO_BASE, 0.01) and near > 0.95, "chuva do tornado: %.2f longe do funil, %.2f junto dele" % [far, near])
+	_check(_near(far, Rain.TORNADO_BASE, 0.01) and near > 0.95, "chuva do tornado: %.2f longe do funil, %.2f junto dele" % [far, near])
 	model.apply_hurricane(1)
 	var cat1 := rain.rate_at(Vector3(900.0, 0.0, 0.0), model)
 	_check(_near(cat1, 1.0, 0.01) and rain.hail_level(model) == 0.0, "furacão de categoria 1: chuva cheia em todo lugar (%.2f) e sem granizo" % cat1)
 	rain.rain_gain = 0.0
 	_check(rain.rate_at(Vector3.ZERO, model) == 0.0, "ganho de chuva em zero desliga a chuva")
-	rain.free()
 
 	# cabos: a constante do shader (tan θ = U² / 408) sai do arrasto e do peso do fio
 	var drag_per_u2 := 0.5 * SimConfig.RHO_AIR * 1.0 * 0.012        # ½·ρ·C_d·d (N/m por (m/s)²)
@@ -657,3 +660,178 @@ func _test_atmosphere() -> void:
 	_check(_near(510.0 / SoundManager.SOUND_SPEED, 1.5, 1.0e-6), "trovão de um raio a 510 m chega 1,5 s depois do clarão")
 	_check(SoundManager._mass_pitch(1500.0) < SoundManager._mass_pitch(80.0) and SoundManager._mass_pitch(80.0) < SoundManager._mass_pitch(5.0),
 		"tom dos impactos: carro %.2f, painel %.2f, tábua %.2f" % [SoundManager._mass_pitch(1500.0), SoundManager._mass_pitch(80.0), SoundManager._mass_pitch(5.0)])
+
+
+# ---- câmera de voo livre ------------------------------------------------------------
+
+## Avança a câmera `seconds` a `rate` quadros por segundo.
+func _fly(cam: FreeCamera, seconds: float, rate: float) -> void:
+	var frames := roundi(seconds * rate)
+	for i in frames:
+		cam.update(1.0 / rate, 0.0)
+
+
+func _test_camera() -> void:
+	# limites: chão, teto e raio do cenário
+	var low := FreeCamera.clamp_position(Vector3(10.0, -5.0, 3.0))
+	var high := FreeCamera.clamp_position(Vector3(0.0, 9000.0, 0.0))
+	var far := FreeCamera.clamp_position(Vector3(3000.0, 50.0, -4000.0))
+	_check(_near(low.y, FreeCamera.MIN_HEIGHT, 1.0e-5) and low.x == 10.0 and _near(high.y, FreeCamera.MAX_HEIGHT, 1.0e-3) and _near(Vector2(far.x, far.z).length(), FreeCamera.MAX_RADIUS, 0.01),
+		"limites da câmera: chão a %.1f m, teto a %.0f m, raio de %.0f m (e mais nada: sem distância mínima)" % [low.y, high.y, Vector2(far.x, far.z).length()])
+
+	# inércia igual em qualquer taxa de quadros
+	var slow := FreeCamera.new()
+	var fast := FreeCamera.new()
+	for cam: FreeCamera in [slow, fast]:
+		cam.place(Vector3(0.0, 50.0, 0.0), Vector3(0.0, 50.0, -100.0))
+		cam.sim_move = Vector3(0.0, 0.0, 1.0)
+	_fly(slow, 2.0, 30.0)
+	_fly(fast, 2.0, 240.0)
+	_check(slow.pos.distance_to(fast.pos) < 0.01 and _near(slow.velocity.length(), slow.speed, 0.01),
+		"voo com inércia: 2 s para a frente dão %.2f m a 30 fps e %.2f m a 240 fps; velocidade final %.1f m/s (base %.0f)" % [
+			-slow.pos.z, -fast.pos.z, slow.velocity.length(), slow.speed])
+	var at_release := slow.pos
+	slow.sim_move = Vector3.ZERO
+	_fly(slow, 3.0, 30.0)
+	_check(_near(slow.pos.distance_to(at_release), slow.speed / slow.brake_rate, 0.05) and slow.velocity == Vector3.ZERO,
+		"soltar a tecla: a câmera desliza %.1f m e para (velocidade / taxa de freio = %.1f m)" % [slow.pos.distance_to(at_release), slow.speed / slow.brake_rate])
+	fast.sim_boost = true
+	_fly(fast, 2.0, 240.0)
+	_check(_near(fast.velocity.length(), fast.speed * fast.boost, 0.1), "Shift: %.0f m/s (×%.0f)" % [fast.velocity.length(), fast.boost])
+	slow.free()
+	fast.free()
+
+	# olhar: pitch limitado, sem roll
+	var cam := FreeCamera.new()
+	cam.place(Vector3(0.0, 20.0, 0.0), Vector3(50.0, 20.0, 0.0))
+	cam.turn(Vector2(0.4, -30.0))
+	cam.update(0.016, 0.0)
+	_check(_near(cam.pitch, FreeCamera.MAX_PITCH, 1.0e-6) and absf(cam.basis.x.y) < 1.0e-6 and (-cam.basis.z).distance_to(FreeCamera.forward_of(cam.yaw, cam.pitch)) < 1.0e-5,
+		"olhar: o pitch para em %.0f° e o horizonte fica nivelado (sem roll)" % rad_to_deg(cam.pitch))
+
+	# atravessar o tornado: nada segura a câmera no eixo
+	cam.place(Vector3(-80.0, 15.0, 0.0), Vector3(0.0, 15.0, 0.0))
+	cam.sim_move = Vector3(0.0, 0.0, 1.0)
+	var closest := 1.0e9
+	for i in 480:
+		cam.update(1.0 / 60.0, 0.0)
+		closest = minf(closest, Vector2(cam.pos.x, cam.pos.z).length())
+	_check(cam.pos.x > 80.0 and closest < 0.5, "voando reto, a câmera atravessa o eixo do tornado (passou a %.2f m dele) e sai do outro lado (x = %.0f m)" % [closest, cam.pos.x])
+
+	# chão: descer não passa do piso e não acumula velocidade contra ele
+	cam.place(Vector3(0.0, 6.0, 0.0), Vector3(0.0, 6.0, -10.0))
+	cam.sim_move = Vector3(0.0, -1.0, 0.0)
+	_fly(cam, 3.0, 60.0)
+	_check(_near(cam.pos.y, FreeCamera.MIN_HEIGHT, 1.0e-5) and cam.velocity.y == 0.0, "descendo, a câmera para a %.1f m do chão" % cam.pos.y)
+	cam.sim_move = Vector3.ZERO
+
+	# ida suave para dentro do núcleo de um tornado que anda, e carona depois
+	var center := Vector3(-40.0, 0.0, 5.0)
+	var drift := Vector3(11.0, 0.0, 0.0)
+	cam.place(Vector3(150.0, 26.0, 165.0), Vector3(0.0, 42.0, 0.0))
+	cam.anchor = center
+	cam.carry = true
+	cam.update(1.0 / 60.0, 0.0)
+	cam.fly_to(center + Vector3(0.0, 15.0, 0.0), center + Vector3(0.0, 300.0, 0.0), 2.2, true)
+	var biggest_step := 0.0
+	for i in 150:
+		var before := cam.pos
+		center += drift / 60.0
+		cam.anchor = center
+		cam.update(1.0 / 60.0, 0.0)
+		biggest_step = maxf(biggest_step, cam.pos.distance_to(before))
+	_check(cam.pos.distance_to(center + Vector3(0.0, 15.0, 0.0)) < 0.01 and _near(cam.pitch, FreeCamera.MAX_PITCH, 1.0e-4) and not cam.is_flying_to(),
+		"tecla N: em 2,2 s a câmera está no eixo do tornado (que andou %.0f m), a 15 m do chão, olhando para cima" % (drift.length() * 2.5))
+	_check(biggest_step < 4.0, "a ida é contínua: o maior passo num quadro foi %.2f m" % biggest_step)
+	for i in 120:
+		center += drift / 60.0
+		cam.anchor = center
+		cam.update(1.0 / 60.0, 0.0)
+	_check(cam.pos.distance_to(center + Vector3(0.0, 15.0, 0.0)) < 0.01, "carona (F): 2 s depois a câmera continua no eixo, levada pelo tornado")
+	# o tornado sai de cena e nasce outro a 400 m: a câmera vai voando, não pula
+	var before_jump := cam.pos
+	center += Vector3(300.0, 0.0, 260.0)
+	cam.anchor = center
+	cam.update(1.0 / 60.0, 0.0)
+	var first_step := cam.pos.distance_to(before_jump)
+	for i in 200:
+		cam.anchor = center
+		cam.update(1.0 / 60.0, 0.0)
+	_check(first_step < 2.0 and cam.pos.distance_to(center + Vector3(0.0, 15.0, 0.0)) < 0.01,
+		"tornado novo a %.0f m: primeiro quadro anda %.2f m e em 3 s a câmera chegou lá" % [Vector3(300.0, 0.0, 260.0).length(), first_step])
+	cam.carry = false
+
+	# câmera automática: mexer larga a órbita sem pulo
+	cam.cinema_center = Vector3.ZERO
+	cam.set_cinematic(true, true)
+	for i in 30:
+		cam.update(1.0 / 60.0, i / 60.0)
+	var in_orbit := cam.pos
+	cam.sim_move = Vector3(1.0, 0.0, 0.0)
+	cam.update(1.0 / 60.0, 0.5)
+	_check(not cam.cinematic and cam.pos.distance_to(in_orbit) < 0.2, "mexer na câmera automática larga a órbita sem pulo (andou %.3f m no quadro)" % cam.pos.distance_to(in_orbit))
+	cam.sim_move = Vector3.ZERO
+
+	# órbita manual: o ponto olhado fica no lugar
+	cam.place(Vector3(60.0, 40.0, 60.0), Vector3(0.0, 0.0, 0.0))
+	var pivot := cam.target
+	cam.orbit(Vector2(0.7, 0.2))
+	cam.update(0.0, 0.0)
+	_check(cam.target.distance_to(pivot) < 0.01 and _near(cam.pos.distance_to(pivot), Vector3(60.0, 40.0, 60.0).length(), 0.01),
+		"órbita: a câmera gira em volta do ponto olhado, que não sai do lugar")
+	cam.free()
+
+	# dentro do funil o volume é desenhado mais ralo (ajuda de visualização)
+	var model := TornadoModel.new()
+	model.apply_ef(3)
+	model.center = Vector3.ZERO
+	model.intensity = 1.0
+	var funnel := model.funnel_radius(15.0)
+	_check(funnel > 2.0 and _near(WindVolumeEffect.interior_gain(Vector3(0.0, 15.0, 0.0), model, SimConfig.CLOUD_BASE, 0.3), 0.3, 1.0e-6)
+		and WindVolumeEffect.interior_gain(Vector3(funnel * 2.0 + 10.0, 15.0, 0.0), model, SimConfig.CLOUD_BASE, 0.3) == 1.0,
+		"densidade do volume: 30%% com a câmera no eixo (funil de %.0f m de raio a 15 m), 100%% fora dele" % funnel)
+
+
+# ---- chuva em espaço de tela ----------------------------------------------------------
+
+func _test_rain_streaks() -> void:
+	_check(_near(Rain.slant_degrees(Vector3.ZERO), 0.0, 1.0e-6) and _near(Rain.slant_degrees(Vector3(Rain.W_RAIN, 0.0, 0.0)), 45.0, 1.0e-3),
+		"chuva: a prumo sem vento, a 45° com vento igual à queda (%.0f m/s)" % Rain.W_RAIN)
+	var model := TornadoModel.new()
+	model.apply_hurricane(5)
+	model.intensity = 1.0
+	var hurricane := Rain.slant_degrees(model.wind_at(Vector3(0.0, 10.0, 0.0)))
+	_check(hurricane > 80.0, "furacão de categoria 5: risco a %.0f° da vertical (quase horizontal)" % hurricane)
+	# câmera voando: a chuva vem de frente
+	var ahead := Rain.drop_velocity(Vector3.ZERO, Vector3(0.0, 0.0, -60.0)).normalized()
+	_check(ahead.z > 0.98, "câmera a 60 m/s no ar parado: a gota vem de frente (%.0f%% do movimento ao longo do voo)" % (ahead.z * 100.0))
+
+	model.apply_ef(3)
+	model.center = Vector3.ZERO
+	model.intensity = 1.0
+	var inside := Rain.visibility_at(Vector3(0.0, 15.0, 0.0), model, SimConfig.CLOUD_BASE)
+	var outside := Rain.visibility_at(Vector3(120.0, 15.0, 0.0), model, SimConfig.CLOUD_BASE)
+	var above := Rain.visibility_at(Vector3(400.0, SimConfig.CLOUD_BASE + 20.0, 0.0), model, SimConfig.CLOUD_BASE)
+	_check(inside == 0.0 and outside == 1.0 and above == 0.0, "a chuva não é desenhada dentro do funil condensado nem acima da base da nuvem")
+
+	# o bloco que vai para a GPU: eixo unitário na direção da gota, base ortonormal
+	var rain := Rain.new()
+	var cam := Camera3D.new()
+	_world.add_child(cam)
+	cam.global_position = Vector3(150.0, 5.0, 0.0)
+	var wind := Vector3(20.0, 0.0, 0.0)
+	for i in 240:
+		rain.update(1.0 / 60.0, 1.0 / 60.0, 1.0, model, cam, wind, SimConfig.CLOUD_BASE, 0.0)
+	var g := rain.gpu
+	var axis := Vector3(g[0], g[1], g[2])
+	var e1 := Vector3(g[4], g[5], g[6])
+	var e2 := Vector3(g[8], g[9], g[10])
+	var want := Rain.drop_velocity(wind, Vector3.ZERO).normalized()
+	_check(g.size() == 20 and axis.distance_to(want) < 0.01 and absf(axis.dot(e1)) < 1.0e-4 and e2.distance_to(axis.cross(e1)) < 1.0e-4 and _near(e1.length(), 1.0, 1.0e-4),
+		"chuva na GPU: 5 vec4, eixo dos riscos = vento de 20 m/s + queda (a %.0f° da vertical), base ortonormal" % Rain.slant_degrees(wind))
+	_check(_near(g[7], rain.rate_at(cam.global_position, model), 1.0e-5) and g[15] >= Rain.STREAK_MIN and g[15] <= Rain.STREAK_MAX,
+		"quantidade de chuva na câmera %.2f e risco de %.2f m (exposição de 1/30 s)" % [g[7], g[15]])
+	var phase := g[3]
+	rain.update(0.0, 1.0 / 60.0, 0.0, model, cam, wind, SimConfig.CLOUD_BASE, 0.0)
+	_check(rain.gpu[3] == phase, "em pausa a chuva para no ar (a fase não anda)")
+	cam.free()

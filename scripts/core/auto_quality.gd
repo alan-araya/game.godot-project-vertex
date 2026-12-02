@@ -30,15 +30,15 @@ const WARMUP := 8.0
 
 ## Degraus do governador, do que menos se nota para o que mais se nota.
 ##   scale / steps: fração da resolução e dos passos do raymarch
-##   dust / rain:   fração das partículas de poeira e de chuva desenhadas
+##   dust:          fração das partículas de poeira desenhadas (a chuva não é mais partícula)
 ##   shadow:        distância das sombras do sol (m) · atlas: lado do atlas de sombras
 ##   ssao:          oclusão de ambiente ligada
 const LEVELS: Array[Dictionary] = [
-	{"label": "completa", "scale": 1.0, "steps": 1.0, "dust": 1.0, "rain": 1.0, "shadow": 340.0, "atlas": 4096, "ssao": true},
-	{"label": "raymarch 80%", "scale": 0.8, "steps": 0.8, "dust": 1.0, "rain": 1.0, "shadow": 340.0, "atlas": 4096, "ssao": true},
-	{"label": "raymarch 80%, partículas 50%", "scale": 0.8, "steps": 0.8, "dust": 0.5, "rain": 0.5, "shadow": 340.0, "atlas": 4096, "ssao": true},
-	{"label": "raymarch 80%, partículas 50%, sombras até 200 m", "scale": 0.8, "steps": 0.8, "dust": 0.5, "rain": 0.5, "shadow": 200.0, "atlas": 2048, "ssao": true},
-	{"label": "raymarch 60%, partículas 25%, sombras até 140 m, sem oclusão de ambiente", "scale": 0.6, "steps": 0.65, "dust": 0.25, "rain": 0.25, "shadow": 140.0, "atlas": 2048, "ssao": false},
+	{"label": "completa", "scale": 1.0, "steps": 1.0, "dust": 1.0, "shadow": 340.0, "atlas": 4096, "ssao": true},
+	{"label": "raymarch 80%", "scale": 0.8, "steps": 0.8, "dust": 1.0, "shadow": 340.0, "atlas": 4096, "ssao": true},
+	{"label": "raymarch 80%, partículas 50%", "scale": 0.8, "steps": 0.8, "dust": 0.5, "shadow": 340.0, "atlas": 4096, "ssao": true},
+	{"label": "raymarch 80%, partículas 50%, sombras até 200 m", "scale": 0.8, "steps": 0.8, "dust": 0.5, "shadow": 200.0, "atlas": 2048, "ssao": true},
+	{"label": "raymarch 60%, partículas 25%, sombras até 140 m, sem oclusão de ambiente", "scale": 0.6, "steps": 0.65, "dust": 0.25, "shadow": 140.0, "atlas": 2048, "ssao": false},
 ]
 
 var enabled := false

@@ -19,6 +19,12 @@ layout(set = 0, binding = 0, std140) uniform VolumeParams {
 	vec4 sub;        // subvórtices: quantidade, fase, raio da órbita / R, força / vmax
 	vec4 post;       // vinheta, grão, clarão do relâmpago (0..1), modo (0 tornado, 1 furacão)
 	vec4 flash_dir;  // xyz direção da cena para o raio (unitário) · w livre
+	// chuva e granizo em espaço de tela (volume_composite.comp; quem preenche é Rain.gpu)
+	vec4 rain_axis;  // xyz direção em que a gota anda em relação à câmera (unitário) · w = fase da chuva (m)
+	vec4 rain_e1;    // xyz perpendicular ao eixo · w = quantidade de chuva na câmera (0..1)
+	vec4 rain_e2;    // xyz eixo × e1 · w = quantidade de granizo (0..1)
+	vec4 rain_color; // rgb luz espalhada pela gota (com o clarão do raio) · w = comprimento do risco (m)
+	vec4 rain_misc;  // fase do granizo (m) · deslocamento das rajadas x, z (m) · abrigo: 1 = câmera debaixo de um teto
 } V;
 
 #define CLOUD_BASE   V.box_min.w

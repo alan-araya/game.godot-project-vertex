@@ -150,6 +150,8 @@ Ficou de fora, ou não ficou bom:
 - Som sem reverberação nem abafamento (dentro de casa soa igual), sem efeito Doppler, sem sirene. Quatro
   variações de madeira e três de pancada: num EF5 a repetição deve aparecer. Com o tornado em cima do
   vilarejo 9 em cada 10 eventos são descartados pelo teto.
+- (Depois do MVP a chuva deixou de ser partícula: hoje são riscos em espaço de tela no passe de
+  composição, ver `scripts/fx/rain.gd`. O item abaixo descreve a versão da fase 4.)
 - A chuva atravessa telhados, não espirra no chão e é desenhada antes do raymarch: a gota que está entre
   a câmera e o funil é escurecida por ele. No furacão, de frente para o vento, os riscos convergem para
   um ponto (correto, mas estranho). O chão molha por igual no mapa inteiro; paredes e telhados não molham.

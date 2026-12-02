@@ -14,6 +14,13 @@ extends Node3D
 ##   --seed=N                      semente do vilarejo
 ##   --cam=wide|street|chase|top|cinema|close|trees   câmera inicial
 ##   --cam-at=x,y,z --cam-to=x,y,z posição e alvo da câmera (passa por cima de --cam)
+##   --cam-speed=X --cam-sens=X    velocidade base do voo (m/s) e sensibilidade do olhar (rad/pixel)
+##   --cam-test="t:comando;..."    depuração: comandos de câmera no tempo, pelo mesmo caminho do teclado.
+##                                 Comandos: core, out, wide, street, top, chase, cinema, follow=0|1,
+##                                 move=direita,cima,frente (eixos segurados, -1..1), look=px/s,px/s
+##                                 (mouse com o botão direito), boost=0|1, speed=m/s, e eventos de
+##                                 verdade pelo caminho de entrada do Godot: key=W,1 · btn=right,1 ·
+##                                 mouse=dx,dy · wheel=±N · print (só imprime a pose)
 ##   --hud=0                       esconde o HUD
 ##   --menu / --no-menu            força ou dispensa a tela inicial (sem argumentos de cena ela aparece;
 ##                                 com --ef, --hurricane, --shot, --selftest, --profile ou --quit-after, não)
@@ -52,7 +59,7 @@ extends Node3D
 
 const SIM_DT := SimConfig.SIM_DT
 
-@onready var camera: OrbitCamera = $Camera
+@onready var camera: FreeCamera = $Camera
 @onready var world_environment: WorldEnvironment = $WorldEnvironment
 @onready var hud_layer: CanvasLayer = $HUD
 
@@ -70,7 +77,7 @@ var village: Village
 var debris: DebrisManager
 var dust: DustParticles
 var bursts: BurstParticles
-var rain: RainParticles
+var rain: Rain
 var bolt: LightningBolt
 var lines: PowerLines
 var sound: SoundManager
@@ -163,6 +170,11 @@ var _chosen_ef := 3
 var _menu_test_done := false
 var _quitting := false
 var _panel_test_done := false
+## roteiro de --cam-test: [tempo, comando] em ordem
+var _cam_script: Array = []
+var _cam_test_mask := 0
+## há uma peça presa (telhado, copa) até 30 m acima da câmera: a chuva de perto não é desenhada
+var _under_roof := false
 ## sombra do volume (WindSim.shadow_tex) vista pelos shaders da cena
 var _shadow_texture: Texture3DRD
 
@@ -274,13 +286,12 @@ func _ready() -> void:
 		dust.setup(quality)
 		BurstParticles.bind_wind(dust, sim.vel_texture)
 		BurstParticles.bind_wind(bursts, sim.vel_texture)
-		if not args.has("no-rain") and not args.has("selftest"):
-			rain = RainParticles.new()
-			add_child(rain)
-			rain.setup(quality, sim.vel_texture)
-			rain.rain_gain = float(args.get("rain", 1.0))
-			if args.has("hail"):
-				rain.hail_override = float(args.hail)
+	# ---- chuva e granizo (sem partículas: riscos no passe de composição) --------
+	if not args.has("no-rain") and not args.has("selftest"):
+		rain = Rain.new()
+		rain.rain_gain = float(args.get("rain", 1.0))
+		if args.has("hail"):
+			rain.hail_override = float(args.hail)
 
 	# ---- raio e som ----------------------------------------------------------
 	bolt = LightningBolt.new()
@@ -336,10 +347,19 @@ func _ready() -> void:
 	panel.setup(self)
 	panel.visible = args.has("panel")
 
+	camera.speed = clampf(float(args.get("cam-speed", camera.speed)), FreeCamera.SPEED_MIN, FreeCamera.SPEED_MAX)
+	camera.look_sensitivity = float(args.get("cam-sens", camera.look_sensitivity))
+	camera.speed_changed.connect(func(v: float) -> void: hud.note("velocidade da câmera: %.0f m/s (%.0f km/h)" % [v, v * 3.6]))
+	camera.anchor = model.center
 	_apply_camera_arg(str(args.get("cam", "wide")))
 	if args.has("cam-at") and args.has("cam-to"):
-		camera.cinematic = false
+		camera.set_cinematic(false)
+		follow = false
 		camera.place(_vec3_arg(str(args["cam-at"])), _vec3_arg(str(args["cam-to"])))
+	for entry in str(args.get("cam-test", "")).split(";", false):
+		var colon := entry.find(":")
+		if colon > 0:
+			_cam_script.append([float(entry.substr(0, colon)), entry.substr(colon + 1)])
 	if _menu_wanted():
 		_open_menu()
 
@@ -470,7 +490,7 @@ func _open_menu() -> void:
 	menu.setup(str(quality.name), model.ef)
 	menu.start_requested.connect(_on_start)
 	# a cena roda ao fundo com a câmera automática
-	camera.cinematic = true
+	camera.set_cinematic(true, true)
 	hud_layer.visible = false
 	panel.visible = false
 	print("Tela inicial aberta (Enter começa; --no-menu dispensa)")
@@ -539,26 +559,136 @@ func set_ef(level: int) -> void:
 		panel.refresh()
 
 
-func _apply_camera_arg(cam_name: String) -> void:
-	camera.cinematic = false
+## Vistas prontas: [posição, alvo, acompanha o tornado]. As duas últimas são em relação
+## ao tornado: `core` é o eixo do funil a 15 m do chão, olhando para cima; `out` é a
+## vista larga de fora dele.
+func _camera_view(cam_name: String) -> Array:
 	match cam_name:
 		"street":
-			camera.place(Vector3(58.0, 2.2, 9.0), Vector3(-20.0, 16.0, 6.0))
+			return [Vector3(58.0, 2.2, 9.0), Vector3(-20.0, 16.0, 6.0), false]
 		"chase":
-			camera.place(model.center + Vector3(-95.0, 14.0, 70.0), model.center + Vector3(0.0, 30.0, 0.0))
-			follow = true
+			return [model.center + Vector3(-95.0, 14.0, 70.0), model.center + Vector3(0.0, 30.0, 0.0), true]
 		"top":
-			camera.place(Vector3(0.0, 330.0, 60.0), Vector3(0.0, 0.0, 0.0))
-		"cinema":
-			camera.cinematic = true
+			return [Vector3(0.0, 330.0, 60.0), Vector3(0.0, 0.0, 0.0), false]
 		"close":
-			camera.place(Vector3(38.0, 9.0, 44.0), Vector3(0.0, 9.0, 0.0))
+			return [Vector3(38.0, 9.0, 44.0), Vector3(0.0, 9.0, 0.0), false]
 		"trees":
 			# de perto num grupo de árvores (semente 7: carvalhos, arbusto, conífera e um álamo ao fundo),
 			# com o sol pelas costas e fora do caminho do tornado
-			camera.place(Vector3(-45.0, 3.4, -63.0), Vector3(-27.0, 5.6, -85.0))
-		_:
-			camera.place(Vector3(150.0, 26.0, 165.0), Vector3(0.0, 42.0, 0.0))
+			return [Vector3(-45.0, 3.4, -63.0), Vector3(-27.0, 5.6, -85.0), false]
+		"core":
+			return [model.center + Vector3(0.0, 15.0, 0.0), model.center + Vector3(0.0, 300.0, 0.0), true]
+		"out":
+			return [model.center + Vector3(120.0, 30.0, 150.0), model.center + Vector3(0.0, 45.0, 0.0), false]
+	return [Vector3(150.0, 26.0, 165.0), Vector3(0.0, 42.0, 0.0), false]
+
+
+## Câmera inicial (--cam=...): vai direto, sem animação.
+func _apply_camera_arg(cam_name: String) -> void:
+	camera.set_cinematic(cam_name == "cinema", true)
+	if cam_name == "cinema":
+		return
+	var view := _camera_view(cam_name)
+	camera.place(view[0], view[1])
+	if view[2]:
+		follow = true
+
+
+## Teclas de vista: a câmera voa até lá. As vistas em relação ao tornado só existem no
+## modo tornado (o furacão não tem núcleo).
+func go_view(cam_name: String, label: String) -> void:
+	var on_storm := cam_name == "core" or cam_name == "out" or cam_name == "chase"
+	if on_storm and model.mode == 1:
+		if cam_name == "core":
+			hud.note("o furacão não tem núcleo para entrar: use T para o tornado")
+			return
+		cam_name = "wide"
+		label = "vista larga"
+		on_storm = false
+	var view := _camera_view(cam_name)
+	follow = view[2]
+	camera.anchor = model.center
+	camera.fly_to(view[0], view[1], 2.2 if cam_name == "core" else 1.8, on_storm)
+	hud.note("câmera: " + label)
+
+
+func _set_follow(on: bool) -> void:
+	follow = on and model.mode == 0
+	hud.note("câmera: acompanha o tornado (voe e olhe à vontade)" if follow else ("câmera: solta do tornado" if model.mode == 0 else "câmera: o furacão não tem tornado para acompanhar"))
+
+
+func _toggle_cinematic() -> void:
+	camera.set_cinematic(not camera.cinematic)
+	hud.note("câmera automática: órbita em volta da tempestade" if camera.cinematic else "câmera livre")
+
+
+func _cam_test_button(index: MouseButton, pressed: bool) -> void:
+	var bit := 1 << (index - 1)
+	if index <= MOUSE_BUTTON_MIDDLE:
+		_cam_test_mask = (_cam_test_mask | bit) if pressed else (_cam_test_mask & ~bit)
+	var button := InputEventMouseButton.new()
+	button.button_index = index
+	button.pressed = pressed
+	button.button_mask = _cam_test_mask
+	button.position = get_viewport().get_visible_rect().size * 0.5
+	Input.parse_input_event(button)
+
+
+## Depuração (--cam-test): executa os comandos de câmera cuja hora chegou.
+func _run_cam_script() -> void:
+	while not _cam_script.is_empty() and _clock >= float(_cam_script[0][0]):
+		var command := str(_cam_script.pop_front()[1])
+		var value := ""
+		var eq := command.find("=")
+		if eq > 0:
+			value = command.substr(eq + 1)
+			command = command.substr(0, eq)
+		print("CAM-TEST t=%.2fs %s %s | antes: pos %s yaw %.1f° pitch %.1f° vel %.1f m/s" % [
+			_clock, command, value, camera.pos.snappedf(0.1), rad_to_deg(camera.yaw), rad_to_deg(camera.pitch), camera.velocity.length()])
+		match command:
+			"core":
+				go_view("core", "dentro do núcleo")
+			"out":
+				go_view("out", "vista larga do tornado")
+			"wide", "street", "top", "chase":
+				go_view(command, command)
+			"cinema":
+				_toggle_cinematic()
+			"follow":
+				_set_follow(value != "0")
+			"move":
+				camera.sim_move = _vec3_arg(value)
+			"look":
+				camera.sim_look = _vec2_arg(value, Vector2.ZERO)
+			"boost":
+				camera.sim_boost = value != "0"
+			"speed":
+				camera.set_speed(float(value))
+			"key":
+				# tecla de verdade, pelo caminho de entrada do Godot: key=W,1 aperta, key=W,0 solta
+				var key_event := InputEventKey.new()
+				key_event.physical_keycode = OS.find_keycode_from_string(value.get_slice(",", 0))
+				key_event.keycode = key_event.physical_keycode
+				key_event.pressed = value.get_slice(",", 1) != "0"
+				Input.parse_input_event(key_event)
+			"btn":
+				# botão do mouse: btn=right,1 · btn=left,0 · btn=middle,1
+				_cam_test_button({"left": MOUSE_BUTTON_LEFT, "right": MOUSE_BUTTON_RIGHT, "middle": MOUSE_BUTTON_MIDDLE}.get(value.get_slice(",", 0), MOUSE_BUTTON_LEFT),
+					value.get_slice(",", 1) != "0")
+			"mouse":
+				# um movimento do mouse, em pixels
+				var motion := InputEventMouseMotion.new()
+				motion.relative = _vec2_arg(value, Vector2.ZERO)
+				motion.position = get_viewport().get_visible_rect().size * 0.5
+				motion.button_mask = _cam_test_mask
+				Input.parse_input_event(motion)
+			"wheel":
+				for i in absi(int(value)):
+					_cam_test_button(MOUSE_BUTTON_WHEEL_UP if float(value) > 0.0 else MOUSE_BUTTON_WHEEL_DOWN, true)
+			"print":
+				pass
+			_:
+				push_warning("--cam-test: comando desconhecido: " + command)
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -596,9 +726,21 @@ func _unhandled_input(event: InputEvent) -> void:
 		KEY_SPACE:
 			paused = not paused
 		KEY_F:
-			follow = not follow
+			_set_follow(not follow)
 		KEY_C:
-			camera.cinematic = not camera.cinematic
+			_toggle_cinematic()
+		KEY_N:
+			go_view("core", "dentro do núcleo")
+		KEY_V:
+			go_view("out", "vista larga do tornado")
+		KEY_F1, KEY_KP_1:
+			go_view("wide", "vista larga do vilarejo")
+		KEY_F2, KEY_KP_2:
+			go_view("street", "rua")
+		KEY_F3, KEY_KP_3:
+			go_view("top", "de cima")
+		KEY_F4, KEY_KP_4:
+			go_view("chase", "perseguição")
 		KEY_H:
 			hud_layer.visible = not hud_layer.visible
 		KEY_R:
@@ -710,15 +852,28 @@ func _process(delta: float) -> void:
 		bursts.update(steps * SIM_DT)
 
 	camera.cinema_center = model.center if model.mode == 0 else Vector3.ZERO
-	if follow and not camera.cinematic and model.mode == 0:
-		camera.target = camera.target.lerp(model.center + Vector3(0.0, 30.0, 0.0), 1.0 - exp(-delta * 2.0))
-		camera._goal_target = camera.target
-	camera.update(delta, sim_time)
+	# F: a câmera pega carona na translação do tornado e continua livre para voar e olhar
+	camera.anchor = model.center
+	camera.carry = follow and model.mode == 0
+	camera.input_enabled = menu == null
+	if not _cam_script.is_empty():
+		_run_cam_script()
+	# tempo real do frame, sem o corte do Godot: a câmera voa igual com a simulação em pausa
+	camera.update(minf(real_ms / 1000.0, 0.1), sim_time)
+	volume.interior = WindVolumeEffect.interior_gain(camera.pos, model, float(sim.u.cloud_base), float(volume.look.inside_clear))
 
 	# ---- atmosfera e som (depois da câmera: a chuva e o ouvinte andam com ela) ----
 	var listener := camera.global_position
 	if rain != null:
-		rain.update(steps * SIM_DT, delta, model, camera, _flash)
+		# teto por cima da câmera (peça ainda presa, camada 2): um raio de física a cada 4 frames
+		if _frames % 4 == 0:
+			var up := PhysicsRayQueryParameters3D.create(listener, listener + Vector3(0.0, 30.0, 0.0), 2)
+			_under_roof = not get_world_3d().direct_space_state.intersect_ray(up).is_empty()
+		# vento da chuva: o do ponto da câmera, lido 4 m acima dela (a gota que chega vem de
+		# cima; rente a uma parede a grade tem vento quase zero e a chuva cairia a prumo)
+		rain.update(steps * SIM_DT, delta, 0.0 if paused else time_scale, model, camera,
+			probe.wind_at(listener + Vector3(0.0, Rain.WIND_SAMPLE_UP, 0.0)), float(sim.u.cloud_base), _flash, _under_roof)
+		volume.rain = rain.gpu
 	if lines != null:
 		lines.update(steps * SIM_DT)
 	sound.update(delta, camera, model, probe.wind_at(listener).length(),
@@ -741,8 +896,6 @@ func _apply_quality_level() -> void:
 	volume.set_detail(float(quality.scale) * float(level.scale), maxi(16, int(float(quality.steps) * float(level.steps))))
 	if dust != null:
 		dust.set_fraction(float(level.dust))
-	if rain != null:
-		rain.set_fraction(float(level.rain))
 	world.debug_set("shadow_dist", float(level.shadow))
 	world.debug_set("atlas", float(level.atlas))
 	world.debug_set("ssao", 1.0 if level.ssao else 0.0)

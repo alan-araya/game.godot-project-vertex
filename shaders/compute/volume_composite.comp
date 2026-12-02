@@ -1,12 +1,129 @@
 // Composição do volume sobre a cena, direto no buffer de cor HDR (antes do glow e
-// do tone mapping do Godot): fundo × transmissão + luz do volume, vinheta e grão.
+// do tone mapping do Godot): fundo × transmissão + luz do volume, chuva, vinheta e grão.
+//
+// A chuva e o granizo são desenhados aqui, sem partículas: riscos procedurais em cilindros
+// em volta da câmera, com o eixo na direção em que a gota anda EM RELAÇÃO À CÂMERA
+// (vento no ponto da câmera + queda − velocidade da câmera; quem calcula é a CPU, em
+// scripts/fx/rain.gd). Num cilindro de raio ρ, o raio de visão que faz o ângulo θ com o
+// eixo encontra a casca a t = ρ / sen θ, na coordenada s = ρ · cotg θ ao longo do eixo: os
+// riscos correm em s e convergem para o ponto de fuga do eixo, como a chuva de verdade
+// vista de um carro. Cada cilindro é uma camada de profundidade (paralaxe de graça), some
+// atrás da geometria (t contra a profundidade da cena) e é somado à imagem: risco claro
+// contra o fundo escuro, quase nada contra o céu claro.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 1) uniform sampler2D scene_tex;   // cópia da cena
 layout(set = 0, binding = 2) uniform sampler2D vol_tex;     // raymarch filtrado
 layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D dst;   // cor da cena
+layout(set = 0, binding = 4) uniform sampler2D depth_tex;   // profundidade da cena (Z invertido)
 
 #include "inc/volume_common.glslinc"
+
+#define RAIN_AXIS   V.rain_axis.xyz
+#define RAIN_PHASE  V.rain_axis.w
+#define RAIN_AMOUNT V.rain_e1.w
+#define HAIL_AMOUNT V.rain_e2.w
+// traço do granizo (m): a pedra é opaca e clara, o olho a vê quase parada (estimativa)
+#define HAIL_STREAK 0.2
+
+float hash21(vec2 p) {
+	vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+	q += dot(q, q.yzx + 33.33);
+	return fract((q.x + q.y) * q.z);
+}
+
+// Camadas: raio do cilindro (m), células na volta, comprimento da célula ao longo do
+// eixo (m), largura do risco (pixels) e ganho. Longe: mais riscos, mais finos e fracos.
+const int RAIN_LAYERS = 3;
+const vec4 LAYER_GEOM[RAIN_LAYERS] = vec4[](
+	vec4(3.0, 96.0, 1.8, 1.0),
+	vec4(8.5, 224.0, 2.3, 0.85),
+	vec4(26.0, 544.0, 3.0, 0.65));
+const float LAYER_GAIN[RAIN_LAYERS] = float[](1.0, 0.8, 0.55);
+
+// Rajadas: cortinas que passam com o vento (0,25 a 1,25 vezes a chuva do lugar).
+float gust(vec2 world_xz) {
+	vec2 q = (world_xz - V.rain_misc.yz) * (1.0 / 34.0);
+	float n = sin(q.x + 1.3 * sin(q.y * 0.7 + 0.5)) + sin(q.y * 1.4 + 1.7 + 1.1 * sin(q.x * 0.6));
+	return 0.75 + 0.25 * n;
+}
+
+// Um cilindro de riscos. `ca`, `sa`: cosseno e seno do ângulo entre o raio e o eixo;
+// `phi`: ângulo em volta do eixo. Devolve a cobertura do pixel (0..1).
+float streaks(float ca, float sa, float phi, float t, float pixel, vec4 geom, float phase,
+		float streak_len, float amount, float seed) {
+	float radius = geom.x;
+	float u = phi * (geom.y / TAU);
+	float column = floor(u);
+	float h_col = hash21(vec2(column, seed));
+	// Cada coluna tem um trilho só (as gotas dela caem uma atrás da outra): a distância ao
+	// trilho, em metros na direção da volta, decide cedo. Nove pixels em dez saem aqui, com
+	// um hash só; é o que deixa o passe barato.
+	float across = abs(fract(u) - (0.2 + 0.6 * fract(h_col * 57.31))) * (TAU * radius / geom.y);
+	float px = pixel * t;
+	float cover = clamp((0.5 * geom.w * px - across) / px + 0.5, 0.0, 1.0);
+	if (cover <= 0.0) return 0.0;
+	// cada coluna tem a sua velocidade de queda (±12%) e o seu deslocamento
+	float v = (radius * ca / sa - phase * (0.88 + 0.24 * h_col)) / geom.z + h_col * 37.0;
+	float h = hash21(vec2(column, floor(v)) + seed * 7.13);
+	if (h >= amount) return 0.0;
+	float h2 = fract(h * 91.7 + h_col * 13.3);
+	// ao longo: o risco ocupa parte da célula, mais forte no meio
+	float frac_len = min(streak_len * (0.7 + 0.6 * h2) / geom.z, 0.7);
+	float along = (fract(v) - 0.5) / (0.5 * frac_len);
+	float body = 1.0 - sstep(0.55, 1.0, abs(along));
+	return cover * body * min(geom.w, 1.0) * (0.55 + 0.45 * h2);
+}
+
+vec3 rain(vec2 uv, ivec2 c, ivec2 size) {
+	vec3 fwd = V.cam_z.xyz;
+	vec3 rd = normalize(fwd + V.cam_x.xyz * (uv.x * 2.0 - 1.0) + V.cam_y.xyz * (1.0 - uv.y * 2.0));
+	float cam_near = V.eye.w;
+	float cam_far = V.cam_x.w;
+	float depth = texelFetch(depth_tex, c, 0).r;
+	float view_z = cam_near * cam_far / (cam_near + depth * (cam_far - cam_near));
+	float t_scene = depth <= 0.0 ? 1.0e9 : view_z / max(dot(rd, fwd), 0.001);
+
+	float ca = dot(rd, RAIN_AXIS);
+	vec3 perp = rd - RAIN_AXIS * ca;
+	float sa = length(perp);
+	// perto do ponto de fuga o cilindro foge para o infinito: a chuva some ali
+	float pole = sstep(0.12, 0.4, sa);
+	if (pole <= 0.0) return vec3(0.0);
+	float phi = atan(dot(perp, V.rain_e2.xyz), dot(perp, V.rain_e1.xyz));
+	// tamanho de um pixel a 1 m (rad)
+	float pixel = 2.0 * length(V.cam_y.xyz) / float(size.y);
+
+	float sum = 0.0;
+	if (RAIN_AMOUNT > 0.001) {
+		// ocupação das células: sobe depressa com pouca chuva (a garoa já risca a tela toda),
+		// vezes a rajada do lugar para onde o pixel olha (uma leitura só, a 12 m)
+		float amount = pow(RAIN_AMOUNT, 0.7) * gust(V.eye.xz + rd.xz * 12.0) * 0.8;
+		for (int i = 0; i < RAIN_LAYERS; i++) {
+			vec4 geom = LAYER_GEOM[i];
+			float t = geom.x / sa;
+			float behind = clamp((t_scene - t) * 2.0, 0.0, 1.0);
+			if (behind <= 0.0) continue;
+			// debaixo de um teto as duas camadas de perto (3 e 8,5 m) somem: não chove dentro de
+			// casa. As de longe já são cortadas pelas paredes, pela profundidade.
+			float open_sky = i < 2 ? 1.0 - V.rain_misc.w : 1.0;
+			sum += streaks(ca, sa, phi, t, pixel, geom, RAIN_PHASE, V.rain_color.w, amount, float(i) + 1.0) * LAYER_GAIN[i] * behind * open_sky;
+		}
+	}
+	vec3 light = V.rain_color.rgb * sum;
+	if (HAIL_AMOUNT * (1.0 - V.rain_misc.w) > 0.001) {
+		// granizo: poucas pedras, perto, traço curto, grosso e claro
+		for (int i = 0; i < 2; i++) {
+			vec4 geom = LAYER_GEOM[i] * vec4(1.0, 0.5, 1.6, 1.7);
+			float t = geom.x / sa;
+			float behind = clamp((t_scene - t) * 2.0, 0.0, 1.0);
+			if (behind <= 0.0) continue;
+			float stone = streaks(ca, sa, phi, t, pixel, geom, V.rain_misc.x, HAIL_STREAK, HAIL_AMOUNT * 0.5, float(i) + 11.0);
+			light += V.rain_color.rgb * (stone * behind * 1.8 * (1.0 - V.rain_misc.w));
+		}
+	}
+	return light * pole;
+}
 
 void main() {
 	ivec2 c = ivec2(gl_GlobalInvocationID.xy);
@@ -16,6 +133,10 @@ void main() {
 	vec2 uv = (vec2(c) + 0.5) / vec2(size);
 	vec4 vol = textureLod(vol_tex, uv, 0.0);
 	vec3 hdr = texelFetch(scene_tex, c, 0).rgb * vol.a + vol.rgb;
+
+	if (RAIN_AMOUNT + HAIL_AMOUNT > 0.001) {
+		hdr += rain(uv, c, size);
+	}
 
 	vec2 centered = uv - 0.5;
 	hdr *= 1.0 - dot(centered, centered) * V.post.x * 1.6;

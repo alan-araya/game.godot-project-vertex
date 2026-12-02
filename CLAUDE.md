@@ -30,7 +30,7 @@ de `scripts/main.gd`).
   solver medidos na partida, ~0,2 s) e o governador de qualidade fica ligado. **Para medir ou comparar,
   passe sempre `--q=high`** (ou outro): isso desliga os dois. `--governor=0|1` força o governador e
   `--governor-test=40` o faz descer os 4 degraus como se o fps fosse 40.
-- **Testes sem GPU** (modelo do vórtice, cargas de vento, falha progressiva, regras de quebra, atmosfera; 107 verificações):
+- **Testes sem GPU** (modelo do vórtice, cargas de vento, falha progressiva, regras de quebra, atmosfera, câmera, chuva; 128 verificações):
   `godot --headless --path . --script tools/run_tests.gd` · sai com código 0 se passou.
   Não há como rodar um teste só: comente as chamadas em `_run()`.
 - **Autoteste da GPU** (solver contra o modelo analítico, tornado parado, sem vilarejo):
@@ -76,6 +76,13 @@ de `scripts/main.gd`).
 - Cena: `--ef=0..5`, `--hurricane=0..5`, `--still --at=x,z`, `--start=x,z --heading=graus`, `--detail=1|2`,
   `--seed=N`, `--cam=wide|street|chase|top|cinema|close|trees`, `--cam-at=x,y,z --cam-to=x,y,z` (câmera
   livre para conferir um detalhe), `--no-village`, `--no-volume`, `--no-particles`, `--time-scale=0.25`, `--hud=0`.
+- **Câmera por roteiro** (ninguém segura o mouse numa execução automática): `--cam-test="t:comando;..."`
+  executa comandos no tempo e imprime a pose antes de cada um (`CAM-TEST ...`). Atalhos: `core`, `out`,
+  `wide`, `street`, `top`, `chase`, `cinema`, `follow=0|1`, `move=direita,cima,frente` (eixos
+  segurados), `look=px/s,px/s`, `boost=0|1`, `speed=m/s`, `print`. Eventos de verdade, pelo caminho
+  de entrada do Godot (`Input.parse_input_event`): `key=W,1`, `btn=right,1`, `mouse=dx,dy`, `wheel=±N`.
+  `btn=right,1` captura o mouse de verdade: solte com `btn=right,0` no mesmo roteiro. `--cam-speed=X`
+  e `--cam-sens=X` mudam a velocidade base e a sensibilidade do olhar.
 - Parâmetro sem editar código: `--set=chave=valor,...` (chaves de `WindSim.u`) e `--look=chave=valor,...`
   (chaves de `WindVolumeEffect.look`).
 - Saídas locais (`shots/`, `logs/`) estão no `.gitignore`. Imagem que vai para a documentação: `docs/media/`.
@@ -122,7 +129,7 @@ TornadoModel (CPU)  ──parâmetros──▶  WindSim (GPU, 60 passos/s)  ─�
   montar a simulação, e só quando não há `--q`. O governador (`update()`, chamado pelo `main` com o tempo
   real do frame) desce um degrau de `LEVELS` quando o fps mediano de 3 s fica abaixo de 50; quem aplica
   é `Main._apply_quality_level` (`WindVolumeEffect.set_detail`, `DustParticles.set_fraction`,
-  `RainParticles.set_fraction`, `WorldEnv.debug_set`). A grade do solver nunca muda em execução.
+  `WorldEnv.debug_set`). A grade do solver nunca muda em execução. A chuva não entra: não é mais partícula.
 - **Destruição fina (`scripts/world/fracture.gd`)**. As regras são funções puras em `Fracture` (os testes
   as chamam direto); quem as aplica é o `DebrisManager`, sem sinal de contato nem script por corpo:
   a cada atualização do rodízio ele compara a velocidade da peça solta com a da atualização anterior, e
@@ -146,10 +153,24 @@ TornadoModel (CPU)  ──parâmetros──▶  WindSim (GPU, 60 passos/s)  ─�
 - **Sombra do volume na cena**. `main.gd` expõe `WindSim.shadow_tex` como o uniform global `wind_shadow`
   (r = sol, g = céu). `volume_shadow()` encadeia três leituras de 110 m ao longo do raio do sol e os
   shaders multiplicam a luz direta por ela na função `light()`.
-- **Atmosfera (`scripts/fx/`, fase 4)**. `RainParticles` são dois `GPUParticles3D` (chuva e granizo)
-  com `shaders/particles/rain.gdshader`: mesmo padrão da poeira (nunca reinicia, vida no shader, lê
-  `vel_tex`), num volume de 72×48×72 m que anda com a câmera; a partícula dá a volta nas laterais e
-  renasce no topo. Ele também decide o "tempo": quanto chove em cada lugar, os episódios de granizo e
+- **Câmera (`scripts/scene/free_camera.gd`)**. `FreeCamera` é de voo livre (WASD/QE, Shift, roda =
+  velocidade, botão direito = olhar com o mouse capturado), com a órbita como modo alternativo (botão
+  esquerdo, em volta do ponto olhado: `focus_for()` escolhe o eixo do tornado ou o chão). O estado é
+  a própria pose (`pos`, `yaw`, `pitch`); os modos automáticos escrevem nela: `set_cinematic()` (tecla
+  C), `fly_to()` (teclas N, V, F1 a F4: `Main.go_view`) e a carona (`carry` + `anchor`, tecla F: a
+  câmera sofre a mesma translação do tornado e continua livre). Limites só em `clamp_position()`
+  (chão a 0,6 m, teto a 600 m, raio de 1500 m). O `main` chama `camera.update()` com o tempo real do
+  frame. Com a câmera dentro do funil, `WindVolumeEffect.interior_gain()` desenha o volume com 30%
+  da densidade (`look.inside_clear`): é ajuda de visualização, não física.
+- **Atmosfera (`scripts/fx/`, fase 4)**. A chuva e o granizo **não são partículas**: `Rain`
+  (`scripts/fx/rain.gd`, um `RefCounted`) calcula por frame, na CPU, o movimento da gota em relação à
+  câmera (vento da sonda 4 m acima da câmera + queda − velocidade da câmera) e entrega 5 `vec4`
+  (`Rain.gpu` → `WindVolumeEffect.rain` → campos `rain_*` de `VolumeParams`). O desenho é em
+  `volume_composite.comp`: 3 cilindros de riscos em volta da câmera, com o eixo nesse movimento,
+  cortados pela profundidade da cena e somados à imagem; o granizo são 2 cilindros de traços curtos.
+  Debaixo de um teto (`Main._under_roof`, um raio de física para cima a cada 4 frames) as camadas de
+  perto somem.
+  `Rain` também decide o "tempo": quanto chove em cada lugar, os episódios de granizo e
   o uniform global `rain_wet` (chão molhado em `ground.gdshader`). `LightningBolt` gera a malha do
   raio a cada descarga; o `main` tira dele o clarão (`WorldEnv.aim_flash`/`set_flash`, `volume.flash`)
   e agenda o trovão. Nada disso entra no vento nem no dano.
@@ -268,12 +289,17 @@ levantamento bruto (6 arquivos, com fontes e o que não foi confirmado). `docs/R
     `gen_audio.py`): não ponha fade nem crossfade neles. O laço vem do `.wav.import`
     (`edit/loop_mode=2`, `compress/mode=0`); reimportar com os padrões tira o laço do arquivo (o
     `SoundManager` o religa em código, mas com QOA).
-31. **A chuva é desenhada antes do raymarch** (passe transparente, sem profundidade): a gota entre a
-    câmera e o funil é escurecida por ele como se estivesse atrás. Escrever profundidade abria buracos
-    no funil na resolução reduzida do raymarch. O raio é opaco e escreve profundidade de propósito.
-32. **A chuva tem uma terceira cópia, reduzida, do modelo do vórtice** (`model_wind()` em
-    `rain.gdshader`: só ambiente, giro e translação), usada fora da caixa. É cosmética: não a "conserte"
-    para ficar igual à armadilha 2, e não tire força nenhuma dela.
+31. **A chuva é desenhada na composição, depois do raymarch** (`volume_composite.comp`): fica por cima
+    do funil e some atrás da geometria pela profundidade da cena, mas não é atenuada pelo volume que
+    está entre a câmera e o risco (os cilindros ficam a 3, 8,5 e 26 m). Sem o `Compositor`
+    (`--no-volume`) não há chuva desenhada; o chão molhado e o som continuam. O raio é opaco e escreve
+    profundidade de propósito.
+32. **A chuva usa um vento só por frame** (o do ponto da câmera): os riscos têm todos a mesma direção,
+    com ponto de fuga no eixo do movimento, e a 0,12–0,4 rad dele a chuva some (o cilindro foge para o
+    infinito). A base em volta do eixo é levada de um frame para o outro (`Rain._e1`, transporte
+    paralelo): recalcular por produto vetorial com um eixo fixo faz o desenho pular quando o vento
+    vira. A fase (`rain_axis.w`) é acumulada na CPU com o tempo real × escala de tempo, não com os
+    passos da simulação (0, 1 ou 2 por frame: a chuva tremeria a 60 Hz).
 33. **Os "engasgos de ~140 ms" eram travadas de ~500 ms do `present`, e não são do projeto.** Na tela
     principal deste notebook (o painel de 240 Hz) a janela do Godot trava ~0,5 s de vez em quando,
     sobretudo nos primeiros 10 s: acontece igual num projeto vazio (0 a 12 travadas em 12 s) e não
@@ -306,6 +332,17 @@ levantamento bruto (6 arquivos, com fontes e o que não foi confirmado). `docs/R
 39. **O carro é uma malha em metros** (`CarBuilder`, 5 superfícies, origem no centro da caixa de colisão)
     com `paint.gdshader` por superfície; a física continua sendo a caixa de 4,4 × 1,25 × 1,8 m. O
     `paint` aceita malha que não é cubo porque `BOX_VERTEX` trabalha em metros com escala 1.
+41. **A câmera não é mais orbital: não existe `camera._goal_target` nem distância mínima.** Para mover
+    a câmera por código use `place()` (na hora), `fly_to()` (suave) ou escreva em `pos`/`yaw`/`pitch`
+    antes do `update()`. `camera.target` é só leitura (ponto olhado: pivô da órbita e mira do clarão).
+    A entrada de mouse fica em `_unhandled_input` (o painel `G` e a tela inicial recebem o clique
+    antes), mas soltar o botão direito é tratado em `_input` e conferido no `update()`: sem isso o
+    mouse ficava capturado se o botão fosse solto em cima de um painel. `Vector3` é float de 32 bits:
+    compare com `FreeCamera.MIN_HEIGHT` por tolerância, não por igualdade.
+42. **Carona no tornado e teletransporte**: quando o tornado sai de cena e nasce outro
+    (`_respawn_storm`), `anchor` pula centenas de metros; `FreeCamera` trata salto maior que
+    `CARRY_JUMP` (8 m num frame) como teletransporte e vai voando em 3 s. `place()` zera a referência
+    da carona: chame-o depois de reposicionar a tempestade, não antes.
 40. **O clarão do relâmpago no volume tem direção** (`VolumeParams.flash_dir`, `flash_light()` em
     `volume_common.glslinc`). O termo antigo, um branco uniforme somado em todo o volume, estourava o
     funil: não volte a somar `flash` sem o fator de face e de oclusão.

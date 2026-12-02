@@ -440,14 +440,18 @@ dano medido foi 22%); o resto da diferença é o vidro abrindo a casa. EF1 não 
 Nada desta seção entra no vento nem no dano: é o que se vê e se ouve em volta. Os números têm fonte
 ou estão marcados como estimativa.
 
-- **Chuva e granizo** (`shaders/particles/rain.gdshader`): a mesma equação dos detritos leves,
-  $\dot v = (u - v)/\tau - g$ com $\tau = w_t/g$, de modo que no ar parado a partícula cai à velocidade
-  terminal $w_t$: gota 6 a 9 m/s (gotas de 2 a 5 mm: 6,5 a 9,1 m/s em Gunn & Kinzer, 1949), granizo 15 a
-  25 m/s (pedras de ~4 a 6 cm; faixas do NSSL citadas de memória, a conferir). $u$ é o vento da simulação
-  dentro da caixa; fora dela, uma cópia reduzida do modelo (ambiente com perfil logarítmico + giro de
-  Vatistas + translação). Com o vento a 60 m/s a chuva anda quase na horizontal, como deve. O granizo
-  quica (restituição 0,3 a 0,55: estimativa). A quantidade de chuva no espaço (30% de fundo, cheia em
-  6 raios do núcleo; cheia no furacão) e os episódios de granizo são cenário.
+- **Chuva e granizo** (`scripts/fx/rain.gd`, `shaders/compute/volume_composite.comp`): não são
+  partículas. O que se desenha é o caminho da gota **em relação à câmera** durante a exposição
+  (1/30 s: estimativa): $v_{rel} = u + (0, -w_t, 0) - v_{cam}$, com $u$ o vento que a sonda dá 4 m acima
+  da câmera e $w_t$ a velocidade terminal (gota: 8 m/s, dentro da faixa de 6,5 a 9,1 m/s de gotas de 2 a
+  5 mm em Gunn & Kinzer, 1949; granizo: 20 m/s, pedra de ~4 cm, faixa do NSSL citada de memória, a
+  conferir). A gota é tratada como se já andasse com o vento (o tempo de resposta $\tau = w_t/g$ é de
+  ~0,8 s). O risco faz com a vertical o ângulo $\arctan(|u_h|/w_t)$: 45° com 8 m/s de vento, 84° no
+  furacão de categoria 5. Os riscos ficam em 3 cilindros (raios de 3, 8,5 e 26 m) com o eixo em
+  $v_{rel}$; o raio de visão que faz o ângulo $\theta$ com o eixo encontra o cilindro de raio $\rho$ a
+  $t = \rho/\sin\theta$, na coordenada $s = \rho\cot\theta$. Simplificações: um vento só para a tela
+  inteira, sem espirro no chão, granizo sem quique. A quantidade de chuva no espaço (30% de fundo,
+  cheia em 6 raios do núcleo; cheia no furacão), as rajadas e os episódios de granizo são cenário.
 - **Chão molhado**: `rain_wet` sobe em ~9 s de chuva cheia e seca em ~3 min (estimativas); escurece o
   asfalto e a terra e baixa a rugosidade.
 - **Raio**: geometria por deslocamento do ponto médio, 2 ou 3 pulsos em ~0,12 s (as descargas de
