@@ -25,10 +25,15 @@ var environment: Environment
 var sun: DirectionalLight3D
 var ground: StaticBody3D
 var flash_light: DirectionalLight3D
+## perfil de pós-processamento do preset (SimConfig.post_profile), antes do governador
+var post: Dictionary = {}
 var _overcast := false
+var _viewport: Viewport
+var _world_environment: WorldEnvironment
 
 
 func setup(root: Node3D, world_environment: WorldEnvironment) -> void:
+	_world_environment = world_environment
 	# ---- céu -----------------------------------------------------------
 	var sky_material := ShaderMaterial.new()
 	sky_material.shader = SKY_SHADER
@@ -80,8 +85,8 @@ func setup(root: Node3D, world_environment: WorldEnvironment) -> void:
 	environment.adjustment_enabled = true
 	environment.adjustment_contrast = 1.08
 	environment.adjustment_saturation = 0.94
-	# SSIL e SDFGI ficam desligados: medidos no preset high com o tornado sobre o vilarejo,
-	# custam ~12% e ~25% de fps, e o SDFGI não acompanha peças que voam.
+	# SSAO, SSIL, SDFGI, reflexos, filtro e penumbra das sombras, glow e anti-aliasing vêm do
+	# perfil de pós-processamento do preset (apply_post, chamado pelo main).
 	world_environment.environment = environment
 
 	# ---- luz -------------------------------------------------------------
@@ -147,6 +152,114 @@ func setup(root: Node3D, world_environment: WorldEnvironment) -> void:
 	instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	ground.add_child(instance)
 	root.add_child(ground)
+
+
+## Aplica um perfil de pós-processamento (SimConfig.post_profile) ao Environment, à luz do
+## sol e ao viewport. Guarda o perfil como base: o governador só tira dele (limit_post).
+func apply_post(p: Dictionary, viewport: Viewport) -> void:
+	post = p.duplicate()
+	_viewport = viewport
+	_apply_post_now(p)
+
+
+## O painel mexeu numa chave do perfil: reaplica.
+func refresh_post() -> void:
+	_apply_post_now(post)
+
+
+## O governador desceu um degrau: o perfil efetivo é o do preset limitado pelo degrau.
+func apply_governor(level: Dictionary) -> void:
+	if _viewport == null:
+		return
+	_apply_post_now(limit_post(post, level))
+
+
+## Perfil do preset limitado por um degrau do governador (AutoQuality.LEVELS). Função pura
+## (os testes a chamam): só desliga ou reduz, nunca liga o que o preset não tinha.
+static func limit_post(base: Dictionary, level: Dictionary) -> Dictionary:
+	var p := base.duplicate()
+	p.shadow_dist = minf(float(p.shadow_dist), float(level.get("shadow", p.shadow_dist)))
+	p.atlas = mini(int(p.atlas), int(level.get("atlas", p.atlas)))
+	if not bool(level.get("ssao", true)):
+		p.ssao = 0
+	if float(level.get("post", 1.0)) < 1.0:
+		# os extras dos presets altos saem antes de tudo o que se nota mais
+		p.ssil = 0
+		p.sdfgi = 0
+		p.ssr = 0
+		p.sun_angle = 0.0
+		p.ssao_q = mini(int(p.ssao_q), 2)
+		if p.aa == "msaa4" or p.aa == "msaa2":
+			p.aa = "smaa"
+	return p
+
+
+func _apply_post_now(p: Dictionary) -> void:
+	var env := environment
+	env.ssao_enabled = int(p.ssao) != 0
+	RenderingServer.environment_set_ssao_quality(int(p.ssao_q) as RenderingServer.EnvironmentSSAOQuality, int(p.ssao_half) != 0, 0.5, 2, 50.0, 300.0)
+	env.ssil_enabled = int(p.ssil) != 0
+	RenderingServer.environment_set_ssil_quality(int(p.ssil_q) as RenderingServer.EnvironmentSSILQuality, int(p.ssil_half) != 0, 0.5, 4, 50.0, 300.0)
+	# luz indireta de tela: a parede que pega sol devolve um pouco dele para o chão e para a
+	# casa vizinha (arte: raio e intensidade escolhidos a olho, contra o custo medido)
+	env.ssil_radius = 6.0
+	env.ssil_intensity = 1.0
+	env.ssil_normal_rejection = 1.0
+	env.sdfgi_enabled = int(p.sdfgi) != 0
+	env.ssr_enabled = int(p.ssr) != 0
+	env.ssr_max_steps = 48
+	env.ssr_fade_in = 0.15
+	env.ssr_fade_out = 2.0
+	env.glow_enabled = int(p.glow) != 0
+	env.glow_intensity = float(p.glow_intensity)
+	env.glow_bloom = float(p.glow_bloom)
+	env.glow_hdr_threshold = float(p.glow_threshold)
+	env.adjustment_contrast = float(p.contrast)
+	env.adjustment_saturation = float(p.saturation)
+	RenderingServer.directional_soft_shadow_filter_set_quality(int(p.shadow_soft) as RenderingServer.ShadowQuality)
+	sun.light_angular_distance = float(p.sun_angle)
+	sun.directional_shadow_max_distance = float(p.shadow_dist)
+	RenderingServer.directional_shadow_atlas_set_size(int(p.atlas), true)
+	if _world_environment != null:
+		if int(p.exposure_auto) != 0:
+			var cam := CameraAttributesPractical.new()
+			cam.auto_exposure_enabled = true
+			cam.auto_exposure_scale = 0.4
+			cam.auto_exposure_speed = 0.5
+			cam.auto_exposure_min_sensitivity = 50.0
+			cam.auto_exposure_max_sensitivity = 400.0
+			_world_environment.camera_attributes = cam
+		else:
+			_world_environment.camera_attributes = null
+	if _viewport != null:
+		var aa := str(p.aa)
+		_viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA if aa == "fxaa" else (Viewport.SCREEN_SPACE_AA_SMAA if aa == "smaa" else Viewport.SCREEN_SPACE_AA_DISABLED)
+		_viewport.use_taa = aa == "taa"
+		_viewport.msaa_3d = Viewport.MSAA_4X if aa == "msaa4" else (Viewport.MSAA_2X if aa == "msaa2" else Viewport.MSAA_DISABLED)
+		_viewport.use_debanding = int(p.debanding) != 0
+
+
+## Linha curta do perfil (HUD e log).
+static func post_label(p: Dictionary) -> String:
+	var parts := PackedStringArray([str(p.aa).to_upper()])
+	if int(p.ssao) != 0:
+		parts.append("SSAO q%d" % int(p.ssao_q))
+	if int(p.ssil) != 0:
+		parts.append("SSIL q%d" % int(p.ssil_q))
+	if int(p.sdfgi) != 0:
+		parts.append("SDFGI")
+	if int(p.ssr) != 0:
+		parts.append("SSR")
+	if float(p.sun_angle) > 0.0:
+		parts.append("penumbra %.1f°" % float(p.sun_angle))
+	parts.append("sombra f%d %d m atlas %d" % [int(p.shadow_soft), int(p.shadow_dist), int(p.atlas)])
+	if int(p.glow) != 0:
+		parts.append("glow %.2f/%.1f" % [float(p.glow_intensity), float(p.glow_threshold)])
+	if int(p.exposure_auto) != 0:
+		parts.append("exposição auto")
+	if int(p.debanding) != 0:
+		parts.append("debanding")
+	return " · ".join(parts)
 
 
 ## Liga, desliga ou muda uma parte cara da cena (para medir, e para o governador de qualidade).

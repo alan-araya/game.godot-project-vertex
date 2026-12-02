@@ -307,6 +307,158 @@ const SNAP_HEIGHT_MAX := 0.2
 const BRANCH_SMALL_WIND := 26.8
 const BRANCH_LARGE_WIND := 33.1
 
+## ---- folhas e galhos principais (árvores dos modelos prontos; ver docs/FISICA.md 6.7) ----
+## A copa fica quase nua no grau de dano 5 das árvores ("descascadas, só tocos dos galhos
+## maiores"): 63,9 m/s nas folhosas e 58,6 nas coníferas (escala EF, docs/pesquisa/02).
+const LEAF_BARE_HARDWOOD := 63.9
+const LEAF_BARE_SOFTWOOD := 58.6
+## Fração máxima da copa que vai embora (raminhos presos aos galhos grossos ficam) e forma
+## da curva entre 26,8 m/s e o vento de copa nua: estimativas.
+const LEAF_LOSS_MAX := 0.95
+const LEAF_LOSS_EXP := 0.8
+## Sorteio por árvore do vento em que a desfolha começa (×0,92 a ×1,08): estimativa.
+const LEAF_SCATTER := 0.08
+## Fração do arrasto da copa que é folha; o resto é galho. Estimativa: decídua sem folha com
+## metade do arrasto da copa cheia (a pesquisa/02 não traz número medido).
+const LEAF_DRAG_SHARE := 0.5
+## O último galho principal sai com 33,1 × LIMB_SPREAD m/s (53 m/s): todos se foram antes do
+## grau de dano 5. Estimativa; o primeiro sai no grau de dano 2 (33,1 m/s).
+const LIMB_SPREAD := 1.6
+## partículas de folha por cartão que some (um cartão é um raminho com dezenas de folhas;
+## a partícula é um punhado): estimativa visual
+const LEAF_PARTICLES_PER_CARD := 1.6
+
+
+## Fração da copa que já se foi com o vento de referência `speed` (0 = cheia).
+static func leaf_loss(speed: float, v_bare: float, scatter: float = 1.0) -> float:
+	var v0 := BRANCH_SMALL_WIND * scatter
+	var t := clampf((speed - v0) / maxf(v_bare - v0, 1.0), 0.0, 1.0)
+	return LEAF_LOSS_MAX * pow(t, LEAF_LOSS_EXP)
+
+
+## Fator da área de arrasto da copa presa: a folhagem que já se foi (a dos cartões que
+## sumiram e a dos galhos principais que saíram, `card_share_gone`) leva a parte de folha
+## do arrasto; os galhos que ficam seguram o resto. Com LEAF_DRAG_SHARE = 0,5 a carga
+## v²·fator ainda cresce com o vento até a copa nua (expoente ~1,4 entre 30 e 48 m/s, na
+## faixa de 1 a 1,5 medida em árvores que se perfilam: estimativa, ver docs/FISICA.md 6.7).
+static func crown_factor(loss: float, card_share_gone: float) -> float:
+	var foliage_left := (1.0 - loss) * (1.0 - card_share_gone)
+	return 1.0 - LEAF_DRAG_SHARE * (1.0 - foliage_left)
+
+
+## Vento em que cada galho principal sai: estratificado entre 33,1 e 33,1 × LIMB_SPREAD
+## (sobe com a ordem) e em ordem sorteada de galho. Devolve [[vento, índice do galho], ...].
+static func limb_winds(count: int, rng: RandomNumberGenerator) -> Array:
+	var order: Array[int] = []
+	for i in count:
+		order.append(i)
+	for i in range(count - 1, 0, -1):
+		var j := rng.randi_range(0, i)
+		var tmp := order[i]
+		order[i] = order[j]
+		order[j] = tmp
+	var out := []
+	for k in count:
+		var u := (k + rng.randf()) / maxf(count, 1)
+		out.append([BRANCH_LARGE_WIND * lerpf(1.0, LIMB_SPREAD, u), order[k]])
+	return out
+
+
+## Massa do galho principal (kg): a fração de madeira dele no modelo (`wood_share`, do
+## .json) aplicada à massa da árvore (a fórmula de massa do vilarejo não muda).
+static func limb_mass(tree_mass: float, wood_share: float) -> float:
+	return tree_mass * wood_share
+
+
+## Área de arrasto da copa presa com o vento de referência `speed`: a perda de folhas e os
+## galhos principais daquele vento já contam (o estado guardado em `t` só sobe), para a
+## carga num vento que chega de repente ser a mesma de um que sobe devagar.
+static func tree_area_at(t: Dictionary, speed: float) -> float:
+	var loss := maxf(float(t.leaf_loss), leaf_loss(speed, float(t.v_bare), float(t.leaf_scatter)))
+	var gone := float(t.card_gone)
+	var winds: Array = t.limb_winds
+	for k in range(int(t.next_limb), winds.size()):
+		if speed >= float(winds[k][0]):
+			gone += float(t.limbs[int(winds[k][1])].card_share)
+	return float(t.area0) * crown_factor(loss, gone)
+
+
+## Prepara o estado de folhas e galhos da árvore em `t` (o dicionário Piece.tree) e devolve
+## o fator de área da copa no vento de falha `v_fail`. A resistência da árvore é calibrada
+## com esse fator: os ventos de falha da escala EF foram observados em árvores que já
+## perdiam folha e galho, e assim a árvore continua caindo no seu `v_fail` (a carga cresce
+## com o vento mesmo com a copa raleando).
+static func setup_tree_loss(t: Dictionary, species: int, variant: int, mass: float, v_fail: float, rng: RandomNumberGenerator) -> float:
+	var limbs := TreeBuilder.limbs(species, variant)
+	t.limbs = limbs
+	t.limb_winds = limb_winds(limbs.size(), rng)
+	t.next_limb = 0
+	t.limbs_gone = 0
+	t.card_gone = 0.0
+	t.leaf_loss = 0.0
+	t.leaf_carry = 0.0
+	t.leaf_scatter = 1.0 + rng.randf_range(-LEAF_SCATTER, LEAF_SCATTER)
+	t.v_bare = LEAF_BARE_SOFTWOOD if species == TreeBuilder.Species.CONIFER else LEAF_BARE_HARDWOOD
+	t.cards = TreeBuilder.card_count(species, variant)
+	t.mass0 = mass
+	t.area0 = 1.0
+	return tree_area_at(t, v_fail)
+
+
+## Solta o galho principal `limb` (um item de TreeBuilder.limbs) da árvore presa `p`: o
+## galho some da malha (bit em `limbs_gone`), a massa dele sai da árvore e, se `make_body`,
+## nasce um corpo rígido com a malha só dele, no mesmo lugar. Devolve a peça (ou null).
+static func break_limb(p: Piece, limb: Dictionary, make_body: bool) -> Piece:
+	var t := p.tree
+	var mesh: MeshInstance3D = t.mesh
+	var id := int(limb.id)
+	t.limbs_gone = int(t.limbs_gone) | (1 << (id - 1))
+	mesh.set_instance_shader_parameter(&"limbs_gone", float(t.limbs_gone))
+	t.card_gone = float(t.card_gone) + float(limb.card_share)
+	var mass := limb_mass(float(t.mass0), float(limb.wood_share))
+	p.mass = maxf(p.mass - mass, 1.0)
+	p.body.mass = p.mass
+	var lm := TreeBuilder.limb_mesh(t.species, t.variant, id)
+	if not make_body or lm == null:
+		return null
+	var xf := mesh.global_transform
+	var base: Vector3 = xf * (limb.base as Vector3)
+	var span: Vector3 = xf.basis * ((limb.dir as Vector3) * float(limb.length))
+	var length := maxf(span.length(), 0.5)
+	var y := span / length
+	var x := y.cross(Vector3.UP if absf(y.y) < 0.95 else Vector3.RIGHT).normalized()
+	var z := x.cross(y).normalized()
+	var body := RigidBody3D.new()
+	body.name = "Galho"
+	var skin := MeshInstance3D.new()
+	skin.mesh = lm
+	for s in mini(lm.get_surface_count(), 2):
+		skin.set_surface_override_material(s, mesh.get_surface_override_material(s))
+	for param in [&"bark_tint", &"leaf_tint", &"leaf_size", &"leaf_loss"]:
+		skin.set_instance_shader_parameter(param, mesh.get_instance_shader_parameter(param))
+	skin.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	body.add_child(skin)
+	# caixa do galho com a folhagem dele: comprimento × ~22% de espessura (estimativa)
+	var thick := clampf(length * 0.22, 0.3, 1.8)
+	var shape := CollisionShape3D.new()
+	var box := BoxShape3D.new()
+	box.size = Vector3(thick, length, thick)
+	shape.shape = box
+	body.add_child(shape)
+	p.body.get_parent().add_child(body)
+	# nasce dentro da esfera da copa da própria árvore: sem isto o galho fica pousado nela
+	body.add_collision_exception_with(p.body)
+	body.global_transform = Transform3D(Basis(x, y, z), base + span * 0.5)
+	skin.global_transform = xf
+	var piece := Piece.wrap(body, box.size * 0.5, mass, Piece.Kind.TREE)
+	# copa porosa (C_d do HWIND sobre a silhueta) e sem sustentação de placa
+	piece.cn = Aero.TREE_CD
+	piece.lift_k = 0.0
+	piece.color = p.color
+	piece.skin = skin
+	piece.area = length * thick
+	return piece
+
 
 static func snap_moment(dbh: float, mor: float) -> float:
 	return PI / 32.0 * KNOT_FACTOR * mor * dbh * dbh * dbh

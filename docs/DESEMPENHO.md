@@ -338,3 +338,72 @@ O que foi feito para caber:
 
 Com isso o `high` ficou dentro da meta (raymarch de até 2,9 ms no EF5) e o `ultra` acima de 55 fps.
 Uma medição intermediária, antes desses cortes, dava 3,6 a 6,1 ms no EF5 `high` e 36 a 47 fps no `ultra`.
+
+## 10. "O que ainda parece CG" e pós-processamento por preset (dez/2026)
+
+**Aviso sobre os números desta seção.** No meio do trabalho outro programa (um segundo Godot e o
+Blender, de outra tarefa) passou a usar a GPU a 96% na mesma máquina. Só as medições marcadas
+"limpa" foram feitas sem ele; as outras têm o ruído dele, e várias (fps de 17 a 30 em qualquer preset,
+inclusive `--post=antes`) foram descartadas por inteiro. **O orçamento pedido (`high` EF5 ≥ 75 fps no
+pior intervalo, `ultra` EF5 ≥ 50) não pôde ser confirmado no fim.**
+
+### Linha de base (limpa, antes de qualquer mudança)
+
+| Cenário | fps mediano / pior intervalo | raymarch |
+|---|---|---|
+| `high` EF3 (2 execuções) | 135–150 / 115–134 | 1,9 ms |
+| `high` EF5 (2) | 112–123 / 103–116 | 2,8–3,2 ms |
+| `ultra` EF5 (2) | 55–65 / 48–50 | 1,7–3,6 ms |
+| `low` EF5 · `medium` EF5 | 259 / 234 · 210 / 198 | 1,2 · 1,6 ms |
+
+O `ultra` EF5 já estava no limite de 50 fps antes desta tarefa (a seção 9 dava 67; a máquina varia).
+
+### Custo do volume novo
+
+Vista fixa e próxima de um EF5 parado (câmera a 150 m, a nuvem de detritos ocupando boa parte da
+tela; `bench.sh`, alternando): raymarch de ~3,5 ms (código de antes) para ~4,7 a 5,5 ms; a nuvem de
+detritos sozinha ~0,8 a 1,1 ms (`--look=debris=0` para comparar). Cortes feitos: grão só onde a
+nuvem é densa, passo 2,5× maior onde só há detritos, variação larga da base lida uma vez por raio,
+segunda escala da base só a menos de 1,3 km. Primeiras execuções do EF5 `high` atravessando o
+vilarejo com o volume novo (parcialmente com concorrência): 92–106 fps de mediana, 86–98 no pior
+intervalo, raymarch 4,1–4,9 ms.
+
+### Pós-processamento: o que entrou
+
+| Efeito | Presets | Custo medido | Ganho visual |
+|---|---|---|---|
+| SSAO qualidade alta (q3, meia resolução) | `high`, `ultra` | não separável do ruído (EF5 `high`: pior intervalo 79 contra 86–98 de base, com concorrência) | assenta melhor casas, carros e cercas no chão |
+| SSIL q2 meia resolução | `high`, `ultra` | idem (pior 88 contra 86–98); vista fixa: dentro do ruído de ±0,7 ms | parede ao sol devolve luz morna para o chão e as sombras do beiral e do carro abrem um pouco |
+| Debanding | `high`, `ultra` | nenhum mensurável | tira o degrau de cor no céu escuro e na névoa |
+| SMAA (mantido), SSAO q2, glow 0,25 | todos | como antes | — |
+
+`low` e `medium` ficam no perfil de antes (o teste confere que não ganham nada caro).
+
+### Avaliados e descartados
+
+| Efeito | Motivo |
+|---|---|
+| TAA | roda depois do `CompositorEffect` e apaga os riscos de chuva desenhados na composição (visto no screenshot); borra o volume, que já tem filtro temporal próprio |
+| MSAA 2×/4× | não alisa o que mais serrilha (volume, que é composto depois; folhagem alpha); a medição limpa não saiu (concorrência); 4× custou visivelmente na medição suja (cena 4,2 contra 2,6 ms) |
+| FXAA | mais barato que o SMAA (custo não separado do ruído), mas alisa menos as ripas e os cabos; sem ganho de luz |
+| SDFGI | −15 a −25% de fps no EF5 `high` (82 contra 92–106 de mediana) e não acompanha peças que voam |
+| SSIL q3 | pior intervalo de 68 fps no EF5 `high` (contra 88 do q2) para diferença pequena |
+| SSAO em resolução cheia | sem diferença visível contra a meia resolução no q3 |
+| Penumbra do sol (PCSS, `sun_angle` 0,5–1°) e filtro 4–5 | sombra de grama e cerca mais mole, pouco visível com o sol fraco sob a tempestade; custo não separado do ruído. Fica em `--post=…,sun_angle=0.5` e no painel `G` |
+| Atlas de 8192 | nenhuma diferença visível com 4 cascatas até 340 m |
+| SSR (asfalto molhado) | o reflexo do céu escuro quase não aparece; medição só com concorrência |
+| Exposição automática | bombeia com o relâmpago e quebra as razões de luminância calibradas do volume (guia §3.7) |
+| Nitidez (FSR/CAS) | o Godot 4.8 só aplica a nitidez com escala 3D por FSR; a 100% de escala não há passe para afiar |
+| Sombra de contato | existe no 4.8 (`rendering/lights_and_shadows/contact_shadow/enabled`), mas é configuração de projeto lida na partida, não por preset; não avaliada |
+| Glow com limiar mais baixo / mais forte | a faixa clara do horizonte (HDR 2,6) virava um halo largo sobre o funil |
+
+Tudo é ligável por `--post=<perfil>,chave=valor` (ex.: `--post=antes,ssil=1`) e, em parte, no painel `G`
+(anti-aliasing, SSAO, SSIL, penumbra, glow). O governador, a partir do primeiro degrau, volta ao
+pós-processamento básico (`WorldEnv.limit_post`).
+
+### Protocolo das razões de luz (vistas `frente`, `contra`, `lado`)
+
+EF3 parado em 0,0, `--q=high --no-rain --lightning-every=9999 --shot-after=12`, câmera a 300 m e 8 m de
+altura olhando para (0, 70, 0): `frente` em (−178, 8, 241), `contra` em (178, 8, −241), `lado` em
+(241, 8, 178). Retângulos (frações da tela): funil 0,44–0,56 × 0,40–0,55 (frente) e 0,46–0,54 × 0,40–0,55
+(contra); horizonte 0,0–0,3 × 0,45–0,60; base 0,3–0,7 × 0,0–0,12.

@@ -9,3 +9,6 @@ logs/
 *.log
 .claude/
 build/
+
+# originais de terceiros (só os processados entram no repositório)
+art_source/

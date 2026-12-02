@@ -20,6 +20,9 @@ const ACCENT := Hud.ACCENT
 const WIDTH := 440.0
 ## atraso (s) entre soltar o slider e recalibrar o vmax
 const RECALIBRATE_DELAY := 0.12
+## modos de anti-aliasing do perfil de pós-processamento (SimConfig.POST_BASE.aa)
+const AA_MODES: Array[String] = ["none", "fxaa", "smaa", "taa", "msaa2", "msaa4"]
+const QUALITY_NAMES: Array[String] = ["muito baixa", "baixa", "média", "alta", "ultra"]
 
 var _main: Node
 var _mono: Font
@@ -104,6 +107,22 @@ func setup(main: Node) -> void:
 		var key: String = t[0]
 		var parts := _split_unit(t[1])
 		_row(parts[0], parts[1], t[2], t[3], func() -> float: return float(volume.look[key]), func(v: float) -> void: volume.look[key] = v)
+
+	var world: WorldEnv = _main.world
+	if world != null and not world.post.is_empty():
+		_section("PÓS-PROCESSAMENTO (PERFIL %s)" % str(world.post.name).to_upper())
+		_row("anti-aliasing", "", 0.0, AA_MODES.size() - 1.0, func() -> float: return float(maxi(AA_MODES.find(str(world.post.aa)), 0)),
+			func(v: float) -> void: _set_post("aa", AA_MODES[clampi(roundi(v), 0, AA_MODES.size() - 1)]), 1.0,
+			func(v: float) -> String: return str(AA_MODES[clampi(roundi(v), 0, AA_MODES.size() - 1)]).to_upper())
+		_row("oclusão de ambiente (SSAO)", "", -1.0, 4.0, func() -> float: return float(world.post.ssao_q) if int(world.post.ssao) != 0 else -1.0,
+			_set_post_level.bind("ssao"), 1.0,
+			func(v: float) -> String: return "desligada" if v < 0.0 else QUALITY_NAMES[clampi(roundi(v), 0, 4)])
+		_row("luz indireta de tela (SSIL)", "", -1.0, 4.0, func() -> float: return float(world.post.ssil_q) if int(world.post.ssil) != 0 else -1.0,
+			_set_post_level.bind("ssil"), 1.0,
+			func(v: float) -> String: return "desligada" if v < 0.0 else QUALITY_NAMES[clampi(roundi(v), 0, 4)])
+		_row("penumbra do sol (PCSS)", "°", 0.0, 3.0, func() -> float: return float(world.post.sun_angle), func(v: float) -> void: _set_post("sun_angle", v))
+		_row("glow: intensidade", "", 0.0, 1.0, func() -> float: return float(world.post.glow_intensity), func(v: float) -> void: _set_post("glow_intensity", v))
+		_row("glow: limiar HDR", "", 0.0, 4.0, func() -> float: return float(world.post.glow_threshold), func(v: float) -> void: _set_post("glow_threshold", v))
 
 	_section("ATMOSFERA E SOM")
 	if _main.rain != null:
@@ -253,6 +272,20 @@ func _restore() -> void:
 		r.setter.call(r.default)
 	_recalibrate_in = -1.0
 	refresh()
+
+
+## Muda uma chave do perfil de pós-processamento e reaplica (vale até restaurar).
+func _set_post(key: String, value: Variant) -> void:
+	var world: WorldEnv = _main.world
+	world.post[key] = value
+	world.refresh_post()
+
+
+## SSAO e SSIL: -1 desliga, 0..4 é a qualidade.
+func _set_post_level(v: float, key: String) -> void:
+	var world: WorldEnv = _main.world
+	world.post[key] = 1 if v >= 0.0 else 0
+	_set_post(key + "_q", maxi(roundi(v), 0))
 
 
 func _set_peak(v: float) -> void:

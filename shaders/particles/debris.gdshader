@@ -33,7 +33,7 @@ uniform float active_fraction = 1.0;
 uniform int event_count = 0;
 uniform vec4 event_pos[8];     // xyz · w = raio
 uniform vec4 event_vel[8];     // xyz
-uniform vec4 event_color[8];   // rgb
+uniform vec4 event_color[8];   // rgb · a = 1 lasca, 0 folha larga, 0,5 raminho de agulha
 uniform ivec2 event_range[8];  // primeiro índice, quantidade
 
 uint pcg(uint v) {
@@ -75,6 +75,11 @@ void process() {
 	float size_rnd = stable(INDEX, 7u);
 	// tempo de resposta: partículas grandes são mais pesadas e seguem menos o vento
 	float tau = mix(0.15, 1.2, size_rnd * size_rnd);
+	// folha (COLOR.a < 1): leve, cai a 1,2 a 2 m/s no ar parado (tau = w_t / g)
+	bool leafy = COLOR.a < 0.75;
+	if (leafy) {
+		tau = mix(0.12, 0.2, size_rnd);
+	}
 
 	if (life <= 0.0 && dt > 0.0) {
 		life = 0.0;
@@ -91,6 +96,7 @@ void process() {
 					total = 4.0 + rnd(INDEX, 5u) * 8.0;
 					life = total;
 					COLOR.rgb = event_color[e].rgb * (0.7 + 0.5 * rnd(INDEX, 6u));
+					COLOR.a = event_color[e].a;
 				}
 			}
 		} else if (stable(INDEX, 21u) < active_fraction && rnd(INDEX, 11u) < dt * 1.5) {
@@ -116,6 +122,7 @@ void process() {
 				vec3 soil = mix(vec3(0.22, 0.16, 0.1), vec3(0.42, 0.35, 0.24), tone);
 				vec3 leaf = mix(vec3(0.12, 0.2, 0.06), vec3(0.35, 0.33, 0.12), tone);
 				COLOR.rgb = rnd(INDEX, 18u) < 0.3 ? leaf : soil;
+				COLOR.a = 1.0;
 			}
 		}
 	}
@@ -152,8 +159,12 @@ void process() {
 		vec3(axis.x * axis.z * (1.0 - cs) + axis.y * sn, axis.y * axis.z * (1.0 - cs) - axis.x * sn, cs + axis.z * axis.z * (1.0 - cs)));
 	float fade = life > 0.0 ? smoothstep(0.0, 0.6, life) : 0.0;
 	float size = mix(0.12, 0.55, size_rnd) * (burst == 1 ? 1.5 : 1.0) * fade;
+	if (leafy) {
+		// punhado de folhas: 0,2 a 0,4 m (o sprite tem uma ou duas folhas)
+		size = mix(0.2, 0.4, size_rnd) * fade;
+	}
 	TRANSFORM[0].xyz = rot[0] * size;
-	TRANSFORM[1].xyz = rot[1] * size * 0.6;
+	TRANSFORM[1].xyz = rot[1] * size * (leafy ? 1.0 : 0.6);
 	TRANSFORM[2].xyz = rot[2] * size;
 	TRANSFORM[3].xyz = life > 0.0 ? pos : vec3(0.0, -100.0, 0.0);
 	VELOCITY = vel;

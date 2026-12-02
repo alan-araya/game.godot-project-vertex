@@ -46,8 +46,6 @@ const SH_SHINGLES := preload("res://shaders/spatial/shingles.gdshader")
 const SH_MASONRY := preload("res://shaders/spatial/masonry.gdshader")
 const SH_WOOD := preload("res://shaders/spatial/wood.gdshader")
 const SH_OPENING := preload("res://shaders/spatial/opening.gdshader")
-const SH_LEAF := preload("res://shaders/spatial/tree.gdshader")
-const SH_BARK := preload("res://shaders/spatial/bark.gdshader")
 
 const CAR_COLORS: Array[Color] = [
 	Color(0.7, 0.1, 0.08), Color(0.12, 0.2, 0.5), Color(0.8, 0.8, 0.82), Color(0.1, 0.1, 0.11), Color(0.85, 0.7, 0.1), Color(0.2, 0.4, 0.25),
@@ -77,8 +75,6 @@ var _tree_vis := RandomNumberGenerator.new()
 var _fx := RandomNumberGenerator.new()
 ## Enfeites dos móveis e dos objetos soltos (fase 5): gerador próprio, pelo mesmo motivo.
 var _prop_vis := RandomNumberGenerator.new()
-var _leaf_material: ShaderMaterial
-var _bark_material: ShaderMaterial
 var counts := {"casas": 0, "arvores": 0, "cercas": 0, "carros": 0, "postes": 0, "objetos": 0, "pecas": 0, "troncos": 0}
 
 
@@ -771,20 +767,18 @@ func _tree(pos: Vector3) -> void:
 			leaf = Color.from_hsv(lerpf(0.2, 0.33, tone.x), lerpf(0.35, 0.55, tone.y), lerpf(0.18, 0.3, tone.z))
 		_:
 			leaf = Color.from_hsv(lerpf(0.2, 0.3, tone.x), lerpf(0.4, 0.58, tone.y), lerpf(0.18, 0.3, tone.z))
-	if _leaf_material == null:
-		_leaf_material = ShaderMaterial.new()
-		_leaf_material.shader = SH_LEAF
-		_bark_material = ShaderMaterial.new()
-		_bark_material.shader = SH_BARK
-
 	var tree := MeshInstance3D.new()
 	var variant := _tree_vis.randi() % TreeBuilder.VARIANTS
 	tree.mesh = TreeBuilder.mesh(species, variant)
-	tree.set_surface_override_material(0, _bark_material)
-	tree.set_surface_override_material(1, _leaf_material)
+	# modelo pronto (assets/trees) ou o gerador procedural: TreeBuilder escolhe o material
+	var mats := TreeBuilder.materials(species, variant)
+	tree.set_surface_override_material(0, mats[0])
+	tree.set_surface_override_material(1, mats[1])
 	tree.set_instance_shader_parameter(&"leaf_tint", leaf)
 	tree.set_instance_shader_parameter(&"bark_tint", bark.lerp(Color(0.3, 0.26, 0.2), _tree_vis.randf() * 0.5))
 	tree.set_instance_shader_parameter(&"leaf_size", 0.0 if species == TreeBuilder.Species.CONIFER else 1.0)
+	tree.set_instance_shader_parameter(&"leaf_loss", 0.0)
+	tree.set_instance_shader_parameter(&"limbs_gone", 0.0)
 	# a malha nominal tem 10 m de altura e 3 m de raio de copa
 	tree.position = Vector3(0.0, -com, 0.0)
 	tree.scale = Vector3(crown_r / TreeBuilder.R, h / TreeBuilder.H, crown_r / TreeBuilder.R)
@@ -820,6 +814,15 @@ func _tree(pos: Vector3) -> void:
 	var cut := h * _fx.randf_range(Fracture.SNAP_HEIGHT_MIN, Fracture.SNAP_HEIGHT_MAX)
 	piece.tree = {"snap": mode.snap, "cut": cut, "species": species, "variant": variant, "mesh": tree,
 		"trunk_shape": trunk_shape, "trunk_r": trunk_r, "trunk_h": trunk_h, "com": com, "h": h}
+	# Folhas e galhos principais (Fracture.setup_tree_loss). Sorteios num gerador próprio,
+	# semeado pela posição: os geradores do vilarejo seguem na mesma sequência de antes.
+	var loss_rng := RandomNumberGenerator.new()
+	loss_rng.seed = hash(Vector2i(roundi(pos.x * 100.0), roundi(pos.z * 100.0))) + _rng.seed
+	var area0 := piece.area
+	# a resistência sai calibrada com a copa que a árvore ainda tem no vento de falha;
+	# depois da calibração a área volta a ser a da copa cheia
+	piece.area = area0 * Fracture.setup_tree_loss(piece.tree, species, variant, mass, piece.v_fail, loss_rng)
+	piece.tree.area0 = area0
 	if mode.snap:
 		counts.troncos += 1
 		# a malha do toco e o material ficam prontos agora: nada de engasgo na hora da quebra
@@ -828,6 +831,8 @@ func _tree(pos: Vector3) -> void:
 		Fracture.splinter_mesh()
 		if manager.log_events:
 			print("ÁRVORE que parte: espécie %d em (%.0f, %.0f), altura %.1f m, d = %.0f cm, falha a %.1f m/s" % [species, pos.x, pos.z, h, float(mode.dbh) * 100.0, piece.v_fail])
+	elif manager.log_events:
+		print("ÁRVORE espécie %d variante %d em (%.0f, %.0f), altura %.1f m, falha a %.1f m/s" % [species, variant, pos.x, pos.z, h, piece.v_fail])
 	counts.pecas += 1
 	var s := Structure.new()
 	s.name = "Arvore"
@@ -835,6 +840,7 @@ func _tree(pos: Vector3) -> void:
 	s.add(piece)
 	s.ref_points.append(pos + Vector3(0.0, h - crown_r, 0.0))
 	manager.add_structure(s)
+	piece.area = area0
 	counts.arvores += 1
 
 

@@ -30,7 +30,7 @@ de `scripts/main.gd`).
   solver medidos na partida, ~0,2 s) e o governador de qualidade fica ligado. **Para medir ou comparar,
   passe sempre `--q=high`** (ou outro): isso desliga os dois. `--governor=0|1` força o governador e
   `--governor-test=40` o faz descer os 4 degraus como se o fps fosse 40.
-- **Testes sem GPU** (modelo do vórtice, cargas de vento, falha progressiva, regras de quebra, atmosfera, câmera, chuva; 128 verificações):
+- **Testes sem GPU** (modelo do vórtice, cargas de vento, falha progressiva, regras de quebra, atmosfera, câmera, chuva, perfis de pós-processamento, folhas e galhos das árvores; 146 verificações):
   `godot --headless --path . --script tools/run_tests.gd` · sai com código 0 se passou.
   Não há como rodar um teste só: comente as chamadas em `_run()`.
 - **Autoteste da GPU** (solver contra o modelo analítico, tornado parado, sem vilarejo):
@@ -153,7 +153,7 @@ TornadoModel (CPU)  ──parâmetros──▶  WindSim (GPU, 60 passos/s)  ─�
   camada de nuvem por `deck_sun()`, ambiente vindo do horizonte); a `shadow_tex` do solver só entra
   para a poeira (canal b) e para a cena. A névoa de distância é `atmosphere()` em
   `inc/volume_common.glslinc`, aplicada na composição à cena e ao céu. Partículas (`debris.gdshader`) e materiais (`ground`, `tree`, `bark`) amostram `wind_vel`.
-- **Materiais da cena (`shaders/spatial/`)**. Tudo procedural, sem textura em disco: `siding` (ripas),
+- **Materiais da cena (`shaders/spatial/`)**. Tudo procedural, sem textura em disco (só as árvores modelo usam as do `assets/trees`): `siding` (ripas),
   `shingles` (telha), `masonry` (concreto e tijolo), `wood` (cerca, poste, caixote), `opening` (janela e
   porta numa caixa só), `paint` (cor lisa), `ground`, `tree` + `bark`. Todos incluem
   `inc/vortex_common.gdshaderinc` (os uniforms globais e `volume_shadow()`); os de caixa incluem
@@ -195,8 +195,16 @@ TornadoModel (CPU)  ──parâmetros──▶  WindSim (GPU, 60 passos/s)  ─�
 - **Interface (`scripts/ui/`)**. `Hud`, `TuningPanel` (tecla G) e `StartMenu` ficam em camadas de canvas
   separadas: a do HUD some com `H`, a do painel e da tela inicial (`UI`, camada 2) não. A tela inicial
   troca de preset recarregando a cena com `Main.restart_args` (estático, passa por cima da linha de comando).
-- **Árvores**. `TreeBuilder` gera 3 malhas por espécie (carvalho, álamo, conífera, arbusto) no tamanho
-  nominal de 10 m e o vilarejo as escala. A física não lê a malha: continua caixa do tronco + esfera da copa.
+- **Árvores (`scripts/world/tree_builder.gd`, `assets/trees/`)**. 3 malhas por espécie (carvalho,
+  álamo, conífera, arbusto) no tamanho nominal de 10 m, que o vilarejo escala. Vêm de **modelos prontos**
+  (CC BY 4.0) preparados por `tools/blender/prep_tree.py` (`.glb` + `.json` por variação, texturas por
+  espécie, `leaf_sprites.png`); sem eles, do gerador procedural de antes (`TreeBuilder.use_models`,
+  `--tree-models=0`). Carvalho, álamo e arbusto saem do mesmo carvalho deformado; a conífera, do
+  junípero. Cada malha tem os galhos principais numerados (`COLOR.a`), um sorteio por cartão de folha
+  (`CUSTOM0.y`) e um LOD 1 feito pelo `TreeBuilder` (subconjunto de índices). A física da árvore não lê a
+  malha (caixa do tronco + esfera da copa), mas lê o `.json`: massa e fração de folha de cada galho
+  principal. Folhas que somem, galhos que viram corpo e a área da copa que cai: `Fracture` (seção
+  "folhas e galhos") e `DebrisManager._shed_branches`; regras em `docs/FISICA.md` 6.7.
 
 `docs/FISICA.md` tem as fórmulas, de onde vêm e o que os testes medem. `docs/pesquisa/` tem o
 levantamento bruto (6 arquivos, com fontes e o que não foi confirmado). `docs/ROADMAP.md` tem o que falta.
@@ -254,7 +262,8 @@ levantamento bruto (6 arquivos, com fontes e o que não foi confirmado). `docs/R
     execução para outra. (Esta nota dizia que a primeira execução depois de editar um `.gdshader`
     engasgava ~0,45 s por variante, com `process 4xx` na linha `PERF`: eram as travadas do `present`
     da armadilha 33, que acontecem em qualquer execução na tela principal deste PC.)
-19. **SSIL e SDFGI estão desligados de propósito** (custam ~12% e ~25% no `high`). O orçamento de
+19. **SSIL só no `high` e no `ultra`; SDFGI desligado** (perfis em `SimConfig.POST`, armadilha 53;
+    o SDFGI custou ~20% de fps e não acompanha peças que voam). O orçamento de
     imagem do chão é o que mais pesa: ele cobre a tela, então leitura de textura que só serve de perto
     ou só no asfalto fica atrás de um `if` em `ground.gdshader`.
 20. **Impacto não é o resíduo sozinho.** `Fracture.contact_dv` vale o menor entre a mudança real de
@@ -364,7 +373,8 @@ levantamento bruto (6 arquivos, com fontes e o que não foi confirmado). `docs/R
 44. **`inside_clear` ficou desligado (padrão 1,0).** Era a muleta de desenhar o volume com 30% da
     densidade com a câmera dentro do funil. Agora o funil é um tubo: `cs_hollow()` tira 95% do condensado
     no eixo (chave `hollow` de `WindSim.u`, vale para o solver e para o raymarch) e `dens_sources.comp`
-    tira a poeira do núcleo. `WindVolumeEffect.interior_gain()` continua existindo (o teste usa) e
+    tira a poeira do núcleo; o raymarch usa o oco ao quadrado (0,25% no eixo; com 5% a visada pelo tubo
+    virava névoa). `WindVolumeEffect.interior_gain()` continua existindo (o teste usa) e
     devolve 1 com o padrão.
 45. **A névoa de distância é a do volume, não a do `Environment`** (`fog_enabled = false` em
     `world_env.gd`; só religa com `--no-volume`). `atmosphere()` roda na composição com a profundidade
@@ -380,7 +390,56 @@ levantamento bruto (6 arquivos, com fontes e o que não foi confirmado). `docs/R
     célula. A nuvem tem de estufar no centro e afundar na borda (`0.5 - n`): com o sinal trocado as bordas
     das células viram cristas finas e a base fica com "veias". E a oclusão do ambiente usa a
     profundidade em relação à forma lisa (`erosion + d_e`): sem isso os vincos acendem em vez de escurecer.
-48. **O raymarch só anda em quatro trechos** (caixa, cilindro do funil, cilindro da nuvem-parede, laje
-    da nuvem cortada na borda da tempestade), calculados em `main()` de `volume_march.comp`. Forma nova
-    que saia desses trechos é cortada com borda reta: aumente o trecho junto. A câmera `top` desceu para
-    95 m (a 330 m ficava dentro da nuvem, que agora é opaca).
+48. **O raymarch só anda em cinco trechos** (caixa, cilindro do funil, cilindro da nuvem-parede, laje
+    da nuvem cortada na borda da tempestade e, desde dez/2026, o cilindro baixo da nuvem de detritos),
+    calculados em `main()` de `volume_march.comp`. Forma nova que saia desses trechos é cortada com borda
+    reta: aumente o trecho junto. A câmera `top` desceu para 95 m (a 330 m ficava dentro da nuvem, que
+    agora é opaca).
+49. **A nuvem de detritos é analítica** (`debris_sigma()` em `volume_march.comp`: saia de EF2 em diante,
+    bainha no EF5, coluna de poeira tênue debaixo do funil pendente do EF0–EF2), com a força tirada do
+    `vmax` e o grão levado pelo giro do modelo. A poeira do solver continua (rastro, casas, sombra na
+    cena), mas com `u.dust_base` de 1,5 para 0,5: com os dois cheios a base virava um tambor marrom
+    opaco. O ganho é `look.debris` (vai em `VolumeParams.look.y`, que era "livre").
+50. **Razões de luz do funil se medem juntas.** A luz de preenchimento (`FILL_GAIN`, `FILL_POW`) clareia o
+    lado de sombra com luz lateral, mas qualquer termo que chegue à face oposta ao sol clareia também o
+    centro da silhueta em contraluz, e a meta frente:contraluz ≥ 8 é apertada (8,4 medido). Por isso o
+    termo angular `(1 + n·sol)^2,5` e o corte do lado iluminado. Mexeu em luz do condensado: refaça as
+    vistas `frente`, `contra` e `lado` (protocolo em `docs/DESEMPENHO.md`, seção 10) e confira as razões.
+51. **Ruído novo na base tem de ter média igual à de antes.** O relevo e a oclusão da base foram
+    calibrados com a média dos canais de `cloud_tex` (0,62 no Perlin-Worley); um termo somado com média
+    errada clareia ou escurece a base inteira (aconteceu: +30%). Misture leituras do mesmo canal
+    (`mix`) ou use a diferença de duas leituras (`macro` em `cs_deck_noise`), que têm média conhecida.
+52. **O ruído do chão é uma textura 3D sem mipmaps** (`wind_noise`, 64³). Camada cujo texel fica menor
+    que o pixel vira serrilhado (de perto, arcos em volta da câmera; de longe e do alto, um padrão de
+    grade). `ground.gdshader` mede o tamanho do pixel no chão por `dFdx`/`dFdy` (fora de qualquer `if`) e
+    leva cada camada para a média antes disso. Camada nova no chão: faça o mesmo.
+53. **Pós-processamento por preset** (`SimConfig.POST` sobre `POST_BASE`, aplicado por
+    `WorldEnv.apply_post`). A qualidade do SSAO e do SSIL e o filtro da sombra são globais do
+    `RenderingServer`, não do `Environment`. O governador não liga nada: `WorldEnv.limit_post` só tira do
+    perfil (os testes conferem). `--post=antes` é o perfil de todos os presets até dez/2026.
+    **TAA não serve aqui**: ele roda depois do `CompositorEffect` e trata como ruído a chuva desenhada na
+    composição (os riscos somem). O `ultra` não tem folga: no EF5 ele já ficava em ~50 fps antes.
+54. **Modelos de árvore: rode o Blender, não edite o `.glb`.** `blender --background --factory-startup
+    --python tools/blender/prep_tree.py [-- oak_0 ...]` refaz tudo de `art_source/trees/` (fora do git;
+    tem um `.gdignore` local para o Godot não importar os originais de 4096²) e grava os `.import`
+    (sem LOD automático, sem compressão de malha, texturas VRAM com mipmaps). Depois:
+    `godot --path . --headless --import`. Deformações e galhos retirados de cada variação ficam em
+    `VARIANTS` no script. O exportador glTF grava `v' = 1 - v`: os canais próprios (UV2, UV3) são
+    desvirados no script, o UV do modelo não.
+55. **Canais da malha da árvore modelo** (os mesmos do procedural para o balanço): `UV2` = (altura/H,
+    w1), `COLOR` = (fase 1, w2, fase 2, galho principal / 16), `CUSTOM0` (`TEXCOORD_2`, RG float) =
+    folha: (profundidade na copa, sorteio do cartão) · casca: (1 = some no LOD 1, 0). O cartão copia os
+    canais do ponto de casca que o sustenta (por isso não descola); o galho de 2º nível parte do w1/w2
+    do pai na junta. `COLOR` chega em 8 bits: o número do galho é `round(a × 16)`. `add_surface_from_arrays`
+    com `CUSTOM0` precisa da flag `ARRAY_CUSTOM_RG_FLOAT << ARRAY_FORMAT_CUSTOM0_SHIFT` (sem ela o Godot
+    espera bytes e a superfície não nasce).
+56. **Uniforms de instância da árvore**: 0 `bark_tint`, 1 `leaf_tint`, 2 `leaf_size`, 3 `trunk_cut`,
+    4 `limbs_gone` (bits, float), 5 `leaf_loss`. O que some (galho, cartão) vai para a origem no
+    `vertex()`: triângulo degenerado, sem fragmento nem sombra. O corte do tronco continua um `discard`.
+    Cor de referência do shader (`bark_ref`, `leaf_mean`) é **linear**: a cor de instância chega
+    linear, e um `vec3` passado por `set_shader_parameter` não é convertido mesmo com `source_color`.
+57. **A área da árvore presa muda com o vento.** `Structure.evaluate` põe em `p.area` a área da copa
+    daquele vento (`Fracture.tree_area_at`), e a resistência foi calibrada com a área do `v_fail`
+    (`Fracture.setup_tree_loss`, em `Village._tree`). Mexeu em `LEAF_DRAG_SHARE`, na curva da desfolha
+    ou nos galhos: confira que a carga `V²·fator` ainda cresce com o vento (há teste) e o dano agregado.
+    Os sorteios de folha e galho usam um gerador próprio semeado pela posição (armadilha 14).

@@ -19,6 +19,7 @@ const TUNABLES: Array = [
 	["wall_drop", "nuvem-parede: rebaixamento (fração da base)", 0.0, 0.5], ["wall_radius", "nuvem-parede: largura", 0.4, 2.0],
 	["slot", "fenda clara: distância ao eixo", 0.5, 4.0], ["bend", "curvatura do eixo (m)", 0.0, 40.0],
 	["soft", "suavidade da borda", 0.3, 3.0],
+	["debris", "nuvem de detritos (analítica)", 0.0, 3.0],
 	["haze", "névoa (1/km)", 0.0, 6.0], ["haze_near", "névoa escura sob a tempestade até (m)", 50.0, 2000.0],
 	["rain_curtain", "cortina de chuva distante (1/km)", 0.0, 4.0],
 	["history", "filtro temporal", 0.0, 0.9],
@@ -40,6 +41,9 @@ var look: Dictionary = {
 	"slot": 1.0,
 	"bend": 12.0,
 	"soft": 1.0,
+	# nuvem de detritos e poeira em volta da base do funil (debris_sigma em volume_march.comp):
+	# multiplicador da extinção. A forma e a força vêm do modelo; isto é só a opacidade.
+	"debris": 1.0,
 	# névoa: extinção junto ao chão (1/km) e até onde ela tem a cor escura de debaixo da tempestade
 	"haze": 0.9,
 	"haze_near": 450.0,
@@ -300,7 +304,7 @@ func _pack_params(scene_data: RenderSceneData, full: Vector2i) -> PackedByteArra
 		sky_color.r, sky_color.g, sky_color.b, look.history,
 		m[0], m[1], m[2], m[3],
 		m[4], m[5], m[6], m[7],
-		look.dens_gain * interior, 0.0, post_time, m[8],
+		look.dens_gain * interior, look.debris, post_time, m[8],
 		float(volume_size.x), float(volume_size.y), float(full.x), float(full.y),
 		far_cool.r, far_cool.g, far_cool.b, SimConfig.RENDER_RADIUS,
 		m[9], m[10], m[11], m[12],

@@ -33,12 +33,16 @@ const WARMUP := 8.0
 ##   dust:          fração das partículas de poeira desenhadas (a chuva não é mais partícula)
 ##   shadow:        distância das sombras do sol (m) · atlas: lado do atlas de sombras
 ##   ssao:          oclusão de ambiente ligada
+##   post:          1 = o pós-processamento do preset inteiro; 0 = sem os extras dos presets
+##                  altos (SSIL, penumbra do sol, MSAA, SSAO acima de média: WorldEnv.limit_post)
+## Sombras, SSAO e pós-processamento são limites: o degrau nunca liga nem aumenta o que o
+## perfil do preset (SimConfig.POST) não tinha.
 const LEVELS: Array[Dictionary] = [
-	{"label": "completa", "scale": 1.0, "steps": 1.0, "dust": 1.0, "shadow": 340.0, "atlas": 4096, "ssao": true},
-	{"label": "raymarch 80%", "scale": 0.8, "steps": 0.8, "dust": 1.0, "shadow": 340.0, "atlas": 4096, "ssao": true},
-	{"label": "raymarch 80%, partículas 50%", "scale": 0.8, "steps": 0.8, "dust": 0.5, "shadow": 340.0, "atlas": 4096, "ssao": true},
-	{"label": "raymarch 80%, partículas 50%, sombras até 200 m", "scale": 0.8, "steps": 0.8, "dust": 0.5, "shadow": 200.0, "atlas": 2048, "ssao": true},
-	{"label": "raymarch 60%, partículas 25%, sombras até 140 m, sem oclusão de ambiente", "scale": 0.6, "steps": 0.65, "dust": 0.25, "shadow": 140.0, "atlas": 2048, "ssao": false},
+	{"label": "completa", "scale": 1.0, "steps": 1.0, "dust": 1.0, "shadow": 1.0e4, "atlas": 16384, "ssao": true, "post": 1.0},
+	{"label": "raymarch 80%, pós-processamento básico", "scale": 0.8, "steps": 0.8, "dust": 1.0, "shadow": 340.0, "atlas": 4096, "ssao": true, "post": 0.0},
+	{"label": "raymarch 80%, pós básico, partículas 50%", "scale": 0.8, "steps": 0.8, "dust": 0.5, "shadow": 340.0, "atlas": 4096, "ssao": true, "post": 0.0},
+	{"label": "raymarch 80%, pós básico, partículas 50%, sombras até 200 m", "scale": 0.8, "steps": 0.8, "dust": 0.5, "shadow": 200.0, "atlas": 2048, "ssao": true, "post": 0.0},
+	{"label": "raymarch 60%, partículas 25%, sombras até 140 m, sem oclusão de ambiente", "scale": 0.6, "steps": 0.65, "dust": 0.25, "shadow": 140.0, "atlas": 2048, "ssao": false, "post": 0.0},
 ]
 
 var enabled := false

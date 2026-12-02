@@ -41,16 +41,31 @@ void fragment() {
 	float dist = length(VERTEX);
 	// detalhe menor que o pixel some com a distância (senão vira chuvisco)
 	float near = 1.0 - smoothstep(25.0, 110.0, dist);
+	// Tamanho do pixel no chão (m), pelas derivadas: cresce com a distância e com o ângulo
+	// rasante. O ruído é uma textura 3D sem mipmaps; uma camada cujo detalhe fica menor que
+	// alguns pixels vira serrilhado e, de longe e do alto, um padrão de grade. Cada camada vai
+	// para a média (0,5) antes disso, e as bordas recortadas (manchas de terra) se alargam.
+	// (média geométrica dos dois eixos: o filtro anisotrópico da textura já cuida do eixo
+	// rasante; com o maior dos dois o gramado de perto ficava borrado)
+	float foot = sqrt(length(dFdx(p)) * length(dFdy(p)));
 
 	float macro = stretch(layer(p, 613.0, 0.6, 0.13), 3.2);
 	float meso = stretch(layer(p, 157.0, 1.9, 0.41), 3.0);
 	float mid = stretch(layer(p, 37.3, 2.7, 0.77), 2.6);
 	float fine = stretch(layer(p, 7.9, 0.3, 0.29), 2.4);
+	// a textura tem 64 texels por período: o detalhe some entre ~1,5 e ~0,5 texel por pixel
+	mid = mix(mid, 0.5, smoothstep(37.3 / 100.0, 37.3 / 35.0, foot));
+	fine = mix(fine, 0.5, smoothstep(7.9 / 100.0, 7.9 / 35.0, foot));
+	// largura extra das passagens recortadas (manchas de terra, trilhas) longe da câmera
+	float blur = clamp(foot * 0.04, 0.0, 0.12);
 	// (as camadas que só aparecem de perto, ou só no asfalto, ficam atrás de um `if`: o
 	// chão cobre a tela quase toda e cada leitura de textura a menos conta)
 	float micro = 0.5;
 	if (near > 0.0) {
-		micro = layer(p, 1.31, 1.1, 0.55) * 0.5 + layer(p, 0.37, 2.3, 0.83) * 0.5;
+		// cada uma vai para a média antes de o texel ficar menor que o pixel (os arcos em volta
+		// da câmera, no gramado a 20-100 m, eram serrilhado delas)
+		micro = mix(layer(p, 1.31, 1.1, 0.55), 0.5, smoothstep(1.31 / 100.0, 1.31 / 35.0, foot)) * 0.5
+			+ mix(layer(p, 0.37, 2.3, 0.83), 0.5, smoothstep(0.37 / 100.0, 0.37 / 35.0, foot)) * 0.5;
 	}
 
 	// ---- ruas: uma ao longo de x (z = 0) e outra ao longo de z (x = 0), só no vilarejo ----
@@ -74,11 +89,15 @@ void fragment() {
 	grass *= 0.7 + 0.6 * mix(0.5, stretch(micro, 2.5), near);
 
 	// ---- terra: falhas no gramado, trilhas de passagem e o acostamento ----
-	float bare = smoothstep(0.76, 0.9, mid * 0.5 + (1.0 - macro) * 0.3 + fine * 0.2);
+	// De longe a mancha de terra é grama rala com terra, não um recorte: a borda alarga e
+	// a mistura cai (o detalhe que a separava da grama já não se resolve).
+	float far = smoothstep(60.0, 400.0, dist);
+	float bare = smoothstep(0.76 - blur, 0.9 + blur, mid * 0.5 + (1.0 - macro) * 0.3 + fine * 0.2);
 	// trilha: curva de nível do ruído médio, interrompida aqui e ali
-	float trail = (1.0 - smoothstep(0.004, 0.013, abs(meso - 0.46))) * smoothstep(0.4, 0.6, mid) * in_town;
-	float soil_mix = max(max(bare * 0.7, trail * 0.6), dirt);
-	vec3 soil = mix(vec3(0.165, 0.125, 0.085), vec3(0.275, 0.22, 0.155), fine);
+	float trail = (1.0 - smoothstep(0.004, 0.013 + blur * 0.3, abs(meso - 0.46))) * smoothstep(0.4, 0.6, mid) * in_town;
+	float soil_mix = max(max(bare * mix(0.7, 0.45, far), trail * 0.6), dirt);
+	// terra seca, um pouco mais escura que antes: as manchas de longe saltavam como recortes claros
+	vec3 soil = mix(vec3(0.15, 0.115, 0.08), vec3(0.235, 0.19, 0.135), fine);
 	soil *= 0.85 + 0.3 * mix(0.5, micro, near);
 	// cascalho claro no acostamento
 	if (dirt * near > 0.0) {
@@ -126,7 +145,7 @@ void fragment() {
 	vec3 n_world = vec3(0.0, 1.0, 0.0);
 	if (near > 0.0) {
 		vec3 nv = texture(wind_noise, vec3(spin(p, 0.8) / 0.53, 0.2)).rgb - 0.5;
-		float rough_n = mix(0.9, 0.2, road) * near;
+		float rough_n = mix(0.9, 0.2, road) * near * (1.0 - smoothstep(0.53 / 100.0, 0.53 / 35.0, foot));
 		n_world = normalize(vec3(nv.x * rough_n, 1.0, nv.z * rough_n));
 	}
 	// grama deitada: a normal vira para onde o vento empurra

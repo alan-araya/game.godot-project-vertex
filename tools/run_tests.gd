@@ -31,6 +31,8 @@ func _run() -> void:
 	_test_fracture()
 	print("== destruição fina: árvore, tronco × raiz ==")
 	_test_tree()
+	print("== árvores dos modelos prontos: folhas e galhos ==")
+	_test_tree_models()
 	print("== destruição fina: vidro ==")
 	_test_glass()
 	print("== destruição fina: míssil de vento ==")
@@ -497,6 +499,157 @@ func _test_tree() -> void:
 	keeper.queue_free()
 
 
+func _test_tree_models() -> void:
+	# ---- limiares e curva da desfolha ----
+	var bare := Fracture.LEAF_BARE_HARDWOOD
+	_check(Fracture.leaf_loss(Fracture.BRANCH_SMALL_WIND - 0.1, bare) == 0.0 and Fracture.leaf_loss(Fracture.BRANCH_SMALL_WIND + 2.0, bare) > 0.0,
+		"a copa começa a ralar no grau de dano 1 das árvores (%.1f m/s)" % Fracture.BRANCH_SMALL_WIND)
+	_check(_near(Fracture.leaf_loss(bare, bare), Fracture.LEAF_LOSS_MAX, 1.0e-6) and _near(Fracture.leaf_loss(Fracture.LEAF_BARE_SOFTWOOD, Fracture.LEAF_BARE_SOFTWOOD), Fracture.LEAF_LOSS_MAX, 1.0e-6),
+		"copa quase nua (%.0f%%) no grau de dano 5: %.1f m/s folhosa, %.1f m/s conífera" % [Fracture.LEAF_LOSS_MAX * 100.0, bare, Fracture.LEAF_BARE_SOFTWOOD])
+	# ordem estável: o estado só sobe (vento que vai e volta não devolve folha) e os cartões
+	# que somem são sempre os de sorteio mais baixo, na mesma ordem
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 11
+	var cards := PackedFloat32Array()
+	for i in 300:
+		cards.append(rng.randf())
+	var state := 0.0
+	var gone_before := {}
+	var stable := true
+	for v in [20.0, 30.0, 35.0, 28.0, 41.0, 33.0, 47.0, 39.0, 55.0, 44.0, 62.0]:
+		state = maxf(state, Fracture.leaf_loss(v, bare))
+		var gone_now := {}
+		var highest_gone := -1.0
+		var lowest_kept := 2.0
+		for i in cards.size():
+			if cards[i] < state:
+				gone_now[i] = true
+				highest_gone = maxf(highest_gone, cards[i])
+			else:
+				lowest_kept = minf(lowest_kept, cards[i])
+		for i in gone_before:
+			if not gone_now.has(i):
+				stable = false
+		if highest_gone >= lowest_kept:
+			stable = false
+		gone_before = gone_now
+	_check(stable and gone_before.size() > 200, "ordem estável: com o vento indo e voltando o cartão que sumiu não volta e sai sempre o de sorteio mais baixo (%d de 300 no fim)" % gone_before.size())
+	# a carga v²·fator cresce com o vento: a árvore calibrada cai no seu v_fail
+	var monotone := true
+	var last := 0.0
+	for k in 90:
+		var v := 25.0 + k * 0.5
+		var load := v * v * Fracture.crown_factor(Fracture.leaf_loss(v, bare), 0.0)
+		if load <= last:
+			monotone = false
+		last = load
+	var expo := log((48.0 * 48.0 * Fracture.crown_factor(Fracture.leaf_loss(48.0, bare), 0.0)) / (30.0 * 30.0 * Fracture.crown_factor(Fracture.leaf_loss(30.0, bare), 0.0))) / log(48.0 / 30.0)
+	_check(monotone and expo > 1.0 and expo < 2.0, "a carga da copa que rala ainda cresce com o vento até 70 m/s (expoente %.2f entre 30 e 48 m/s, árvore perfilada: 1 a 1,5)" % expo)
+	var winds := Fracture.limb_winds(6, rng)
+	var order_ok := winds.size() == 6
+	var seen := {}
+	for k in winds.size():
+		var w: float = winds[k][0]
+		seen[int(winds[k][1])] = true
+		if w < Fracture.BRANCH_LARGE_WIND or w > Fracture.BRANCH_LARGE_WIND * Fracture.LIMB_SPREAD or (k > 0 and w < float(winds[k - 1][0])):
+			order_ok = false
+	_check(order_ok and seen.size() == 6, "galhos principais saem um a um entre %.1f (grau de dano 2) e %.1f m/s, cada um uma vez" % [Fracture.BRANCH_LARGE_WIND, Fracture.BRANCH_LARGE_WIND * Fracture.LIMB_SPREAD])
+	var drops := 0
+	for i in 2000:
+		if TreeBuilder.lod1_drops_card(rng.randf()):
+			drops += 1
+	_check(_near(drops / 2000.0, TreeBuilder.LOD1_CARD_DROP, 0.04), "o LOD 1 deixa de fora %.0f%% dos cartões (sorteio próprio)" % (drops / 20.0))
+
+	# ---- reserva procedural: sem os modelos tudo continua funcionando ----
+	TreeBuilder.use_models = false
+	TreeBuilder.reset()
+	var proc := TreeBuilder.mesh(TreeBuilder.Species.OAK, 0)
+	var proc_mats := TreeBuilder.materials(TreeBuilder.Species.OAK, 0)
+	_check(not TreeBuilder.has_model(TreeBuilder.Species.OAK, 0) and proc.get_surface_count() == 2 and TreeBuilder.limbs(TreeBuilder.Species.OAK, 0).is_empty()
+		and TreeBuilder.card_count(TreeBuilder.Species.OAK, 0) == TreeBuilder.PROCEDURAL_CARDS and proc_mats[0].shader == TreeBuilder.SH_BARK,
+		"sem os modelos: malha procedural (%d triângulos), sem galhos que saem, material procedural" % TreeBuilder.triangle_count(proc))
+	var t_proc := {"mesh": null}
+	var f_proc := Fracture.setup_tree_loss(t_proc, TreeBuilder.Species.OAK, 0, 1000.0, 43.0, rng)
+	_check(t_proc.limb_winds.is_empty() and f_proc < 1.0 and f_proc > 0.5, "sem os modelos a copa ainda rala (fator de área %.2f no vento de falha)" % f_proc)
+	TreeBuilder.use_models = true
+	TreeBuilder.reset()
+
+	# ---- modelos prontos (pulados se os assets não estiverem no projeto) ----
+	if not TreeBuilder.has_model(TreeBuilder.Species.OAK, 0):
+		print("  (assets/trees ausente: verificações dos modelos puladas)")
+		return
+	var coherent := true
+	var budget := true
+	var worst := 0
+	var notes := []
+	for sp in 4:
+		for var_i in TreeBuilder.VARIANTS:
+			if not TreeBuilder.has_model(sp, var_i):
+				coherent = false
+				notes.append("%d/%d sem modelo" % [sp, var_i])
+				continue
+			var m := TreeBuilder.mesh(sp, var_i)
+			var meta := TreeBuilder.meta(sp, var_i)
+			var tris := TreeBuilder.triangle_count(m)
+			worst = maxi(worst, tris)
+			budget = budget and tris <= 3500
+			if tris != int(meta.triangles.total):
+				coherent = false
+				notes.append("%d/%d triângulos %d contra %d" % [sp, var_i, tris, meta.triangles.total])
+			var share := 0.0
+			for limb: Dictionary in TreeBuilder.limbs(sp, var_i):
+				share += float(limb.card_share)
+				var lm := TreeBuilder.limb_mesh(sp, var_i, int(limb.id))
+				if lm == null or TreeBuilder.triangle_count(lm) != int(limb.triangles):
+					coherent = false
+					notes.append("%d/%d galho %d" % [sp, var_i, limb.id])
+			if share > 1.0 or (m.surface_get_format(1) & Mesh.ARRAY_FORMAT_CUSTOM0) == 0:
+				coherent = false
+	_check(coherent, ".json coerente com o .glb nas 12 malhas (triângulos, galhos e malha de cada galho)%s" % ("" if notes.is_empty() else ": " + ", ".join(notes)))
+	_check(budget, "orçamento: no máximo %d triângulos por árvore no nível principal (alvo ~3 mil)" % worst)
+	var oak_axis := TreeBuilder.trunk_at(TreeBuilder.Species.OAK, 0, 1.6)
+	var village_r := 0.16 + 10.0 * 0.018
+	_check(float(oak_axis.radius) > village_r * 0.6 and float(oak_axis.radius) < village_r * 1.6,
+		"tronco do carvalho a 1,6 m: raio %.2f m no modelo, colisão de %.2f m (o carvalho velho é mais grosso)" % [oak_axis.radius, village_r])
+
+	# ---- galho que sai: massa conservada, malha e bits ----
+	if _world == null:
+		_world = Node3D.new()
+		root.add_child(_world)
+	var body := RigidBody3D.new()
+	var mesh := MeshInstance3D.new()
+	mesh.mesh = TreeBuilder.mesh(TreeBuilder.Species.OAK, 0)
+	mesh.position = Vector3(0.0, -4.0, 0.0)
+	body.add_child(mesh)
+	_world.add_child(body)
+	body.global_position = Vector3(-80.0, 4.0, 40.0)
+	var tree_kg := 2200.0
+	var tree := Piece.wrap(body, Vector3(2.4, 5.0, 2.4), tree_kg, Piece.Kind.TREE)
+	tree.tree = {"species": TreeBuilder.Species.OAK, "variant": 0, "mesh": mesh}
+	var factor := Fracture.setup_tree_loss(tree.tree, TreeBuilder.Species.OAK, 0, tree_kg, 43.0, rng)
+	tree.tree.area0 = 28.0
+	var limbs: Array = tree.tree.limbs
+	var parts_kg := 0.0
+	var made := 0
+	var bits := 0
+	var cards_gone := 0.0
+	for limb: Dictionary in limbs:
+		var part := Fracture.break_limb(tree, limb, true)
+		bits |= 1 << (int(limb.id) - 1)
+		cards_gone += float(limb.card_share)
+		if part != null:
+			made += 1
+			parts_kg += part.mass
+			if made == 1:
+				_check(part.body.get_child_count() == 2 and part.body.global_position.y > 4.0 and part.kind == Piece.Kind.TREE,
+					"galho %d: corpo rígido com a malha dele, nascido na copa (%.1f m), %.0f kg" % [limb.id, part.body.global_position.y, part.mass])
+	_check(made == limbs.size() and limbs.size() >= 3 and _near(parts_kg + tree.mass, tree_kg, 1.0e-3) and _near(body.mass, tree.mass, 1.0e-3),
+		"%d galhos (%.0f kg) + o resto da árvore (%.0f kg) = %.0f kg: massa conservada" % [made, parts_kg, tree.mass, tree_kg])
+	_check(int(tree.tree.limbs_gone) == bits and _near(float(mesh.get_instance_shader_parameter(&"limbs_gone")), float(bits), 1.0e-6) and _near(float(tree.tree.card_gone), cards_gone, 1.0e-6),
+		"os galhos que saíram somem da malha da árvore (bits %d no uniform de instância) e levam %.0f%% dos cartões" % [bits, cards_gone * 100.0])
+	_check(factor < 1.0 and factor > 0.4, "carvalho calibrado com a copa do vento de falha: %.0f%% da área a 43 m/s" % (factor * 100.0))
+
+
 ## Casa mínima: uma parede com janela presa ao chão e uma água de telhado em cima.
 func _glass_house(x: float, glass_v: float) -> Structure:
 	var s := Structure.new()
@@ -612,6 +765,28 @@ func _test_auto_quality() -> void:
 	for i in 800:
 		changed = off.update(0.025, true) or changed
 	_check(not changed and off.level == 0, "governador desligado (com --q) não age")
+	# pós-processamento por preset: low e medium não ganham nada caro; o governador só tira
+	var low := SimConfig.post_profile("low")
+	var medium := SimConfig.post_profile("medium")
+	var before := SimConfig.post_profile("high", "antes")
+	var cheap := true
+	for p: Dictionary in [low, medium]:
+		cheap = cheap and int(p.ssil) == 0 and int(p.sdfgi) == 0 and int(p.ssr) == 0 and float(p.sun_angle) == 0.0 \
+			and int(p.ssao_q) <= int(before.ssao_q) and int(p.atlas) <= int(before.atlas) and not str(p.aa).begins_with("msaa")
+	_check(cheap, "pós-processamento: low e medium não ligam SSIL, SDFGI, SSR, penumbra nem MSAA e não passam do perfil de antes")
+	var over := SimConfig.post_profile("ultra", "antes,ssil=1,aa=taa,sun_angle=0.5")
+	_check(int(over.ssil) == 1 and str(over.aa) == "taa" and is_equal_approx(float(over.sun_angle), 0.5) and int(over.ssao_q) == int(before.ssao_q),
+		"--post=antes,chave=valor: parte do perfil de antes e troca só as chaves pedidas")
+	var never_up := true
+	for preset_name: String in AutoQuality.ORDER:
+		var base := SimConfig.post_profile(preset_name)
+		for level: Dictionary in AutoQuality.LEVELS:
+			var p := WorldEnv.limit_post(base, level)
+			never_up = never_up and int(p.ssao) <= int(base.ssao) and int(p.ssil) <= int(base.ssil) and int(p.ssao_q) <= int(base.ssao_q) \
+				and float(p.shadow_dist) <= float(base.shadow_dist) and int(p.atlas) <= int(base.atlas) and float(p.sun_angle) <= float(base.sun_angle)
+	var top_extra := WorldEnv.limit_post(SimConfig.post_profile("ultra"), AutoQuality.LEVELS[1])
+	_check(never_up and int(top_extra.ssil) == 0 and float(top_extra.sun_angle) == 0.0 and WorldEnv.limit_post(low, AutoQuality.LEVELS[0]) == low,
+		"governador: nenhum degrau liga ou aumenta o que o perfil do preset não tinha; o primeiro degrau tira os extras do ultra")
 
 
 # ---- atmosfera (fase 4) ---------------------------------------------------------------

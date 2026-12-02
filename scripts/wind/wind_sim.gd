@@ -58,8 +58,11 @@ var u: Dictionary = {
 	"dust_fall": 1.5,
 	"dust_fade": 0.2,
 	"smoke_fade": 0.25,
-	# nuvem de detritos na base do funil (fase 4): fonte extra onde o vento junto ao chão passa de ~40 m/s
-	"dust_base": 1.5,
+	# nuvem de detritos na base do funil (fase 4): fonte extra onde o vento junto ao chão passa de ~40 m/s.
+	# Era 1,5 e fazia um disco marrom liso e opaco; desde dez/2026 a forma da nuvem de detritos é
+	# analítica (debris_sigma em volume_march.comp) e o solver só acrescenta o que o vento faz
+	# com ela (rastro, casas no caminho) e a sombra dela na cena. Visual, não entra no dano.
+	"dust_base": 0.5,
 	# base da nuvem (m). O funil condensa onde o déficit de pressão cobre a coluna de ar até
 	# ela: daqui o valor vai para dens_sources.comp (este bloco), para o raymarch
 	# (WindVolumeEffect lê esta mesma chave) e para TornadoModel.funnel_radius (o HUD passa).

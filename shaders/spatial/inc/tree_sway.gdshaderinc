@@ -51,3 +51,11 @@ vec3 tree_sway(mat4 model, vec3 wind, vec2 uv2, vec4 color) {
 	float upright = smoothstep(0.85, 0.98, normalize(up).y);
 	return (bend + flutter + comb) * upright;
 }
+
+// Galho principal que já se soltou: COLOR.a = número do galho / 16 (0 = tronco ou galho
+// que não sai) e `mask` = bits dos galhos que caíram (bit 0 = galho 1). O vértice vai para
+// a origem: o triângulo some sem custar fragmento (também na sombra).
+bool tree_limb_gone(float limb_code, float mask) {
+	int id = int(round(limb_code * 16.0));
+	return id > 0 && ((int(mask) >> (id - 1)) & 1) == 1;
+}

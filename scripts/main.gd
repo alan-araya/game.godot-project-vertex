@@ -46,6 +46,10 @@ extends Node3D
 ##   --marks                       com --profile, tempo de GPU de cada etapa da velocidade
 ##   --env=chave=valor,...         depuração do custo da cena: shadows=0|1, shadow_dist=m, splits=2|4,
 ##                                 atlas=lado, ssao=0|1, glow=0|1 (WorldEnv.debug_set)
+##   --post=perfil,chave=valor,... pós-processamento: o perfil de outro preset (low, medium, high,
+##                                 ultra) ou "antes" (o de todos até dez/2026), e/ou chaves de
+##                                 SimConfig.POST_BASE (aa=none|fxaa|smaa|taa|msaa2|msaa4, ssao_q=0..4,
+##                                 ssil=0|1, sun_angle=graus, glow_threshold=...). Ex.: --post=antes,ssil=1
 ##   --hitches                     imprime os engasgos (frames acima de 40 ms) sem o resto do --profile
 ##   --hitch-ms=X                  limiar do engasgo em ms (padrão 40)
 ##   --governor=0|1                desliga ou liga o governador de qualidade (sem --q ele já vem ligado)
@@ -54,6 +58,7 @@ extends Node3D
 ##   --pressure=sor|jacobi --iters=N   solver da pressão e número de varreduras (para medir)
 ##   --debug-breaks                imprime cada quebra, míssil, vidro e árvore partida, com a posição
 ##   --no-breaks --no-missiles     desliga a quebra por impacto ou o míssil de vento (para medir)
+##   --tree-models=0               árvores do gerador procedural em vez dos modelos de assets/trees
 ##   --selftest                    confere a GPU contra o modelo analítico e sai
 ##   --quit-after=S                sai depois de S segundos
 
@@ -261,6 +266,9 @@ func _ready() -> void:
 	# ---- mundo ---------------------------------------------------------------
 	world = WorldEnv.new()
 	world.setup(self, world_environment)
+	# pós-processamento do preset (SimConfig.POST), ou o que --post pedir
+	world.apply_post(SimConfig.post_profile(str(quality.name), str(args.get("post", ""))), get_viewport())
+	print("Pós-processamento (%s): %s" % [world.post.name, WorldEnv.post_label(world.post)])
 	# medições do custo de cada parte da cena (--env=chave=valor,...)
 	for pair in str(args.get("env", "")).split(",", false):
 		var ev := pair.split("=")
@@ -275,6 +283,8 @@ func _ready() -> void:
 	debris.log_events = args.has("debug-breaks")
 	debris.enable_breaks = not args.has("no-breaks")
 	debris.enable_missiles = not args.has("no-missiles")
+	# árvores: modelos prontos (assets/trees) ou o gerador procedural (--tree-models=0)
+	TreeBuilder.use_models = str(args.get("tree-models", "1")) != "0"
 
 	if not args.has("no-particles"):
 		bursts = BurstParticles.new()
@@ -902,9 +912,9 @@ func _apply_quality_level() -> void:
 	volume.set_detail(float(quality.scale) * float(level.scale), maxi(16, int(float(quality.steps) * float(level.steps))))
 	if dust != null:
 		dust.set_fraction(float(level.dust))
-	world.debug_set("shadow_dist", float(level.shadow))
-	world.debug_set("atlas", float(level.atlas))
-	world.debug_set("ssao", 1.0 if level.ssao else 0.0)
+	# sombras, oclusão de ambiente e os extras do pós-processamento: o degrau só tira do perfil
+	# do preset (WorldEnv.limit_post), nunca liga o que ele não tinha
+	world.apply_governor(level)
 	hud.set_notice(governor.notice)
 	print("GOVERNADOR t=%.1fs %s" % [_clock, governor.notice])
 

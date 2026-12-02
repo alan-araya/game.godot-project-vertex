@@ -94,6 +94,9 @@ var missile_releases := 0
 var glass_broken := 0
 var trees_snapped := 0
 var trees_uprooted := 0
+## galhos principais soltos e cartões de folha perdidos (soma das árvores)
+var limbs_broken := 0
+var leaves_lost := 0.0
 ## imprime cada quebra, impacto e árvore partida com a posição (--debug-breaks)
 var log_events := false
 ## liga ou desliga cada regra (para medir e para os testes A/B)
@@ -163,6 +166,8 @@ func clear() -> void:
 	glass_broken = 0
 	trees_snapped = 0
 	trees_uprooted = 0
+	limbs_broken = 0
+	leaves_lost = 0.0
 	released_total = 0
 	first_release_wind = 0.0
 	peak_ground_wind = 0.0
@@ -187,7 +192,7 @@ func _physics_process(delta: float) -> void:
 		var released := s.evaluate(probe)
 		_shed_covering(s)
 		if s.is_tree:
-			_shed_branches(s)
+			_shed_branches(s, not released.is_empty())
 		if not s.shattered.is_empty():
 			_glass_bursts(s)
 		if released.is_empty():
@@ -258,23 +263,89 @@ func _shed_covering(s: Structure) -> void:
 	shed_events += 1
 
 
-## Galhos e folhas saem antes de a árvore cair: os pequenos a partir de 26,8 m/s, os
-## grandes de 33,1 m/s (escala EF, árvores, graus de dano 1 e 2). Saem como partícula.
-func _shed_branches(s: Structure) -> void:
-	if bursts == null or s.last_speed < Fracture.BRANCH_SMALL_WIND:
-		return
+## Galhos e folhas saem antes de a árvore cair (regras em Fracture, docs/FISICA.md 6.7):
+##  - a copa rala de verdade a partir de 26,8 m/s (grau de dano 1): `leaf_loss` sobe com o
+##    vento de referência e nunca desce; os cartões somem no shader na ordem do sorteio de
+##    cada um e o mesmo tanto sai como partícula de folha;
+##  - os galhos principais saem um a um a partir de 33,1 m/s (grau de dano 2): somem da
+##    malha e viram corpo rígido (se o teto de peças soltas deixar);
+##  - raminhos finos saem como lascas escuras, como antes.
+## A área da copa presa cai com o que se foi (Fracture.crown_factor).
+## `falling` = a árvore acabou de se soltar nesta avaliação: a copa ainda perde as folhas
+## daquele vento (a mesma rajada que a derrubou), mas nenhum galho sai mais dela.
+func _shed_branches(s: Structure, falling: bool = false) -> void:
 	var p := s.pieces[0]
-	if not p.attached:
+	if (not p.attached and not falling) or p.tree.is_empty() or s.last_speed < Fracture.BRANCH_SMALL_WIND * (1.0 - Fracture.LEAF_SCATTER):
 		return
-	var chance := clampf((s.last_speed - Fracture.BRANCH_SMALL_WIND) / 25.0, 0.0, 1.0) * 0.4
+	var t := p.tree
+	var mesh: MeshInstance3D = t.mesh
+	var speed := s.last_speed
+	var crown_r := p.half.x / 0.8
+	var crown := s.center
+	# ---- folhas ----
+	var loss := Fracture.leaf_loss(speed, float(t.v_bare), float(t.leaf_scatter))
+	if loss > float(t.leaf_loss) + 0.002:
+		# os cartões de sorteio entre o valor antigo e o novo, nos galhos que ainda estão lá
+		var cards := (loss - float(t.leaf_loss)) * float(t.cards) * (1.0 - float(t.card_gone))
+		t.leaf_loss = loss
+		mesh.set_instance_shader_parameter(&"leaf_loss", loss)
+		leaves_lost += cards
+		t.leaf_carry = float(t.leaf_carry) + cards * Fracture.LEAF_PARTICLES_PER_CARD
+		var n := mini(int(t.leaf_carry), 40)
+		if n > 0:
+			t.leaf_carry = float(t.leaf_carry) - n
+			if bursts != null:
+				var leaf_kind := 0.5 if int(t.species) == TreeBuilder.Species.CONIFER else 0.0
+				var c := p.color
+				bursts.emit(crown, s.last_wind * 0.6, Color(c.r, c.g, c.b, leaf_kind), n, crown_r * 0.75)
+		p.area = float(t.area0) * Fracture.crown_factor(loss, float(t.card_gone))
+	# ---- galhos principais ----
+	var winds: Array = t.limb_winds
+	var next := int(t.next_limb)
+	if not falling and next < winds.size() and speed >= float(winds[next][0]):
+		t.next_limb = next + 1
+		_break_limb(p, s, t.limbs[int(winds[next][1])])
+	# ---- raminhos ----
+	if bursts == null or speed < Fracture.BRANCH_LARGE_WIND:
+		return
+	var chance := clampf((speed - Fracture.BRANCH_LARGE_WIND) / 25.0, 0.0, 1.0) * 0.3
 	if randf() > chance:
 		return
-	var crown := s.center + Vector3(randf_range(-1.0, 1.0), randf_range(-1.0, 1.0), randf_range(-1.0, 1.0)) * p.half.x
-	bursts.emit(crown, s.last_wind * 0.5, p.color, 3 + int(chance * 10.0), p.half.x * 0.6)
-	if s.last_speed >= Fracture.BRANCH_LARGE_WIND:
-		# galhos grandes: lascas escuras, da cor da casca
-		bursts.emit(crown, s.last_wind * 0.35, Color(0.24, 0.18, 0.13), 2 + int(chance * 6.0), p.half.x * 0.4)
+	var at := crown + Vector3(randf_range(-1.0, 1.0), randf_range(-1.0, 1.0), randf_range(-1.0, 1.0)) * p.half.x
+	bursts.emit(at, s.last_wind * 0.35, Color(0.24, 0.18, 0.13), 2 + int(chance * 6.0), p.half.x * 0.4)
 	shed_events += 1
+
+
+## Solta um galho principal: some da árvore e nasce como corpo rígido (pedaço reciclável,
+## sem colisão entre detritos), se o teto de peças soltas deixar.
+func _break_limb(p: Piece, s: Structure, limb: Dictionary) -> void:
+	# o galho entra como pedaço: recicla um pedaço parado antigo se o teto pedir
+	var cap := fragment_cap()
+	if fragments.size() + 1 > cap:
+		_recycle(fragments.size() + 1 - cap)
+	var room := free.size() < MAX_FREE and fragments.size() < cap
+	var part := Fracture.break_limb(p, limb, room)
+	limbs_broken += 1
+	var at := p.body.global_transform * Vector3.ZERO
+	p.area = float(p.tree.area0) * Fracture.crown_factor(float(p.tree.leaf_loss), float(p.tree.card_gone))
+	if part != null:
+		at = part.position()
+		part.set_fragment_layers()
+		part.body.angular_damp = TREE_ROLL_DAMP
+		part.body.linear_velocity = s.last_wind * 0.25 + Vector3(0.0, 1.0, 0.0)
+		part.body.angular_velocity = Vector3(randf_range(-1.0, 1.0), randf_range(-0.5, 0.5), randf_range(-1.0, 1.0))
+		part.last_vel = part.body.linear_velocity
+		part.last_tick = _tick
+		part.release_tick = _tick
+		part.attached = false
+		free.append(part)
+		fragments.append(part)
+	piece_broken.emit(at, Piece.Kind.TREE, Fracture.limb_mass(float(p.tree.mass0), float(limb.wood_share)))
+	if bursts != null:
+		bursts.emit(at, s.last_wind * 0.35, Color(0.62, 0.5, 0.33), 8, 0.6)
+	if log_events:
+		print("GALHO %d de %s em %s com %.1f m/s (%.0f kg%s)" % [int(limb.id), s.name, _where(at), s.last_speed,
+			Fracture.limb_mass(float(p.tree.mass0), float(limb.wood_share)), "" if part != null else ", sem corpo: teto"])
 
 
 ## Cacos claros de cada janela que acabou de estilhaçar.
@@ -320,6 +391,9 @@ func _on_released(p: Piece) -> void:
 				print("ÁRVORE partida em %s com %.1f m/s (corte a %.1f m)" % [_where(p.position()), p.peak_wind, float(p.tree.cut)])
 		else:
 			trees_uprooted += 1
+			if log_events:
+				print("ÁRVORE desenraizada em %s com %.1f m/s (falha nominal a %.1f m/s, copa com %.0f%% da área)" % [_where(p.position()), p.peak_wind, p.v_fail,
+					100.0 * p.area / maxf(float(p.tree.get("area0", p.area)), 1.0e-6)])
 		# Solta, a árvore deixa de ser a caixa-placa da fase 1: arrasto de copa porosa e
 		# perfilada (HWIND) e nenhuma sustentação de placa (ver Aero.free_tree_cn).
 		p.cn = Aero.free_tree_cn(p.half)
@@ -698,6 +772,6 @@ func stats_line() -> String:
 	script_ms_sum = 0.0
 	script_ms_max = 0.0
 	script_ticks = 0
-	return "estruturas=%d peças soltas=%d (total %d, dormindo %d) no ar=%d mais rápida=%.1f m/s mais alta=%.0f m · dano %.0f%% · vento a 3 m %.1f m/s · 1ª falha com %.1f m/s · quebras=%d pedaços=%d (reciclados %d) míssil=%d (soltou %d) vidros=%d árvores partidas=%d desenraizadas=%d · script %.1f ms (pico %.1f)" % [
+	return "estruturas=%d peças soltas=%d (total %d, dormindo %d) no ar=%d mais rápida=%.1f m/s mais alta=%.0f m · dano %.0f%% · vento a 3 m %.1f m/s · 1ª falha com %.1f m/s · quebras=%d pedaços=%d (reciclados %d) míssil=%d (soltou %d) vidros=%d árvores partidas=%d desenraizadas=%d galhos=%d cartões de folha=%.0f · script %.1f ms (pico %.1f)" % [
 		structures.size(), free.size(), released_total, asleep, airborne, fastest, highest, damage_fraction() * 100.0, peak_ground_wind, first_release_wind,
-		breaks_total, fragments.size(), recycled_total, missile_hits, missile_releases, glass_broken, trees_snapped, trees_uprooted, script_avg, script_peak] + " = " + parts
+		breaks_total, fragments.size(), recycled_total, missile_hits, missile_releases, glass_broken, trees_snapped, trees_uprooted, limbs_broken, leaves_lost, script_avg, script_peak] + " = " + parts

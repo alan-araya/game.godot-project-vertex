@@ -17,6 +17,9 @@ render_mode cull_disabled, shadows_disabled;
 instance uniform vec3 leaf_tint : source_color, instance_index(1) = vec3(0.13, 0.22, 0.08);
 // 1 = folha larga (recorte grosso) · 0 = agulha (recorte fino)
 instance uniform float leaf_size : instance_index(2) = 1.0;
+// fração da copa que já se foi (0 = cheia, 1 = nua): sobe o limiar do recorte, sempre
+// no mesmo ruído do espaço da malha (os mesmos buracos crescem, nada pisca)
+instance uniform float leaf_loss : instance_index(5) = 0.0;
 
 varying vec3 v_obj;
 varying vec2 v_vol;
@@ -53,7 +56,7 @@ void fragment() {
 	float cut = (clump.a - 0.5) * 2.0 + (leaf.a - 0.5) * 2.4 + 0.5;
 	// buracos por toda a copa (deixam ver os tufos de trás) e contorno bem recortado;
 	// longe, o recorte fica menor que o pixel e é desligado para não cintilar
-	float keep = mix(1.6, 0.38 + facing * 0.62, near);
+	float keep = mix(1.6, 0.38 + facing * 0.62, near) - leaf_loss * 3.2;
 	if (cut > keep) {
 		discard;
 	}

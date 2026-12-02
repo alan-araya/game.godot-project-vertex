@@ -29,13 +29,16 @@ Laptop, com a simulação a 60 passos por segundo. O que ficou de fora está [no
 - **Detritos com aerodinâmica de placa**: força normal por face, autorrotação, Magnus e decolagem do
   chão. Um carro de 1500 kg desliza com ~49 m/s e só decola com ~88 m/s, como nos ensaios publicados.
   A peça solta que bate forte vira tábuas; a árvore solta tem o arrasto de copa porosa do HWIND.
+- **Árvores de modelos prontos** (CC BY 4.0, adaptados no Blender): a copa rala com o vento a partir de
+  26,8 m/s e as folhas voam no vento da simulação; os galhos principais se soltam um a um a partir de
+  33,1 m/s e viram corpos rígidos; o tronco parte ou a raiz cede, como antes.
 - **Câmera de voo livre**: voa como um drone (WASD, mouse), atravessa o funil, entra no núcleo com
   uma tecla e pega carona no tornado; a órbita continua no botão esquerdo.
 - **Atmosfera**: chuva e granizo sem partículas (riscos em espaço de tela, inclinados pelo vento no
   ponto da câmera: quase horizontais no furacão), chão que molha, relâmpago com raio ramificado e
   trovão atrasado pela distância, cabos
   em catenária que balançam e arrebentam, e som sintetizado em código (rugido, vento, chuva, madeira).
-- **Testado**: 128 verificações da física sem GPU e um autoteste que compara o solver da GPU com o
+- **Testado**: 146 verificações da física sem GPU e um autoteste que compara o solver da GPU com o
   modelo analítico (erro médio do perfil tangencial: 5,5%).
 
 Fórmulas, fontes e resultados dos testes: [docs/FISICA.md](docs/FISICA.md).
@@ -142,6 +145,8 @@ Com opções (depois de `--`):
 | `--no-rain`, `--no-cables` | desliga a chuva e o granizo, ou os cabos dos postes |
 | `--lightning-at=S[,graus,m]` | força um raio aos S segundos (rumo e distância opcionais) |
 | `--governor=0\|1` | desliga ou liga o governador de qualidade |
+| `--post=perfil,chave=valor` | pós-processamento: o perfil de outro preset (`low`, `medium`, `high`, `ultra`) ou `antes` (o de todos os presets até dez/2026), e/ou chaves avulsas (`aa=none\|fxaa\|smaa\|taa\|msaa2\|msaa4`, `ssao_q=0..4`, `ssil=0\|1`, `sun_angle=graus`, `glow_threshold=...`; lista em `SimConfig.POST_BASE`). Ex.: `--post=antes,ssil=1` |
+| `--look=debris=X` | opacidade da nuvem de detritos (1 padrão, 0 tira) |
 
 ### Qualidade automática
 
@@ -150,7 +155,7 @@ medidos em ~0,2 s, confirmam ou corrigem (o passo tem de caber em 7,5 ms). Em ex
 **governador** acompanha o fps mediano de 3 s; se ele fica abaixo de 50, baixa um degrau do que não muda
 a física e avisa no canto do HUD:
 
-1. raymarch a 80% da resolução e dos passos;
+1. raymarch a 80% da resolução e dos passos, e o pós-processamento sem os extras dos presets altos;
 2. metade das partículas de poeira desenhadas;
 3. sombras do sol até 200 m, atlas de 2048;
 4. raymarch a 60%, um quarto das partículas, sombras até 140 m, sem oclusão de ambiente.
@@ -270,9 +275,13 @@ scripts/audio/    mixagem do som
 scripts/ui/       HUD, painel de ajustes, tela inicial
 shaders/compute/  solver e raymarch (GLSL)
 shaders/spatial/  materiais procedurais da cena
-assets/audio/     sons gerados por tools/gen_audio.py (nenhum asset de terceiros)
+assets/audio/     sons gerados por tools/gen_audio.py
+assets/trees/     árvores adaptadas de modelos CC BY 4.0 (tools/blender/prep_tree.py)
 tools/            testes, gerador de áudio e utilitários
 docs/             física, desempenho, pesquisa, roadmap
 ```
 
 O guia para trabalhar no código (arquitetura e armadilhas) está em [CLAUDE.md](CLAUDE.md).
+
+Créditos dos modelos de árvore (modificados; detalhes em [ASSETS_LICENSES.md](ASSETS_LICENSES.md)):
+"Oak tree" de massive-graphisme e "Juniper" de evolveduk, no Sketchfab, sob CC BY 4.0.

@@ -13,7 +13,7 @@ layout(set = 0, binding = 0, std140) uniform VolumeParams {
 	vec4 sky_color;  // rgb luz difusa do céu · w = filtro temporal
 	vec4 center;     // xyz centro do vórtice no chão · w = raio do núcleo R0
 	vec4 vortex;     // vmax, alargamento por metro, inclinação x, inclinação z
-	vec4 look;       // ganho de densidade, livre, tempo, intensidade do vórtice
+	vec4 look;       // ganho de densidade, ganho da nuvem de detritos, tempo, intensidade do vórtice
 	vec4 sizes;      // largura e altura do alvo do raymarch · largura e altura da tela
 	vec4 fog;        // rgb névoa distante do lado oposto ao sol · w = alcance da marcha (m)
 	vec4 sub;        // subvórtices: quantidade, fase, raio da órbita / R, força / vmax

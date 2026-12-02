@@ -494,6 +494,65 @@ de uma execução para outra):
 O míssil sozinho responde por 1 a 6 pontos (peças soltas por impacto ÷ 770 peças; no EF2, sem o míssil, o
 dano medido foi 22%); o resto da diferença é o vidro abrindo a casa. EF1 não muda: o vento de referência das casas não chega ao limiar do vidro.
 
+### 6.7 Folhas e galhos principais (árvores dos modelos prontos)
+
+As árvores vêm de modelos prontos adaptados (`assets/trees`, `tools/blender/prep_tree.py`): cada malha
+traz os galhos principais numerados (4 a 5 por árvore, os maiores filhos diretos do tronco por
+volume de madeira) e um sorteio fixo por cartão de folha. A física da árvore inteira não mudou de forma
+(mesmo corpo, mesma colisão, mesmo `v_fail`, mesmo critério tronco × raiz da seção 6.3); entram três
+regras, avaliadas junto com a estrutura (~6 vezes por segundo, `DebrisManager._shed_branches`):
+
+**Desfolha.** A fração da copa que já se foi segue o vento de referência da árvore e nunca desce:
+
+$$L(V) = 0{,}95\left(\frac{V - V_1 s}{V_5 - V_1 s}\right)^{0{,}8},\qquad 0 \le L \le 0{,}95$$
+
+com $V_1 = 26{,}8$ m/s (grau de dano 1 das árvores, "galhos pequenos quebrados"), $V_5$ = 63,9 m/s nas
+folhosas e 58,6 m/s nas coníferas (grau de dano 5, "árvores descascadas, só tocos dos galhos
+maiores"; escala EF, `docs/pesquisa/02`) e $s$ = 0,92 a 1,08 por árvore. O teto de 0,95, o expoente 0,8
+e a faixa de $s$ são **estimativas**. No shader o cartão some quando o sorteio dele fica abaixo de $L$:
+a copa perde sempre os mesmos cartões, na mesma ordem, e não pisca. Os cartões que somem num passo
+($\Delta L$ × cartões × fração que ainda está presa) saem como partícula de folha (1,6 partículas por
+cartão: **estimativa visual**), com o sprite recortado do atlas do modelo, e seguem o vento da simulação
+como os outros detritos leves (tempo de resposta 0,12 a 0,2 s: queda de 1,2 a 2 m/s, a de uma folha).
+
+**Galhos principais.** Cada galho tem o seu vento de quebra, estratificado entre 33,1 m/s (grau de
+dano 2, "galhos grandes quebrados") e 33,1 × 1,6 = 53 m/s (**estimativa**: no grau de dano 5 só restam
+tocos), em ordem sorteada por árvore; sai um por avaliação. O galho some da malha da árvore (bit no
+uniform de instância `limbs_gone`) e nasce como corpo rígido com a malha só dele (caixa de comprimento ×
+22% de espessura, $C_n$ = 0,29 do HWIND, sem sustentação de placa; entra como pedaço reciclável e
+respeita o teto de peças soltas). Massa: $m_{galho} = m_{árvore} \cdot f_{madeira}$, com $f_{madeira}$ a
+fração do volume de madeira do modelo que é daquele galho (tubo: área × raio médio / 2, medido no
+Blender); a árvore perde essa massa (o teste confere a soma). Árvore que acabou de cair não solta mais
+galhos.
+
+**Área de arrasto da copa.** A folhagem que se foi (cartões sumidos e os dos galhos que saíram) leva a
+parte de folha do arrasto:
+
+$$A = A_0\left[1 - k\left(1 - (1-L)(1-g)\right)\right],\qquad k = 0{,}5$$
+
+com $g$ a fração dos cartões que estava nos galhos que saíram. $k$ = 0,5 (metade do arrasto da copa
+cheia é folha) é **estimativa**: a pesquisa não traz medida de árvore desfolhada. Com $k$ = 0,5 a carga
+$V^2 A(V)$ ainda cresce com o vento até a copa nua, com expoente ~1,4 entre 30 e 48 m/s (árvores que se
+perfilam ficam entre 1 e 1,5: a carga cresce menos que $V^2$).
+
+**Calibração.** Os ventos de falha da escala EF foram observados em árvores que já perdiam folha e
+galho. A resistência da árvore é calibrada no `v_fail` com a área que ela teria naquele vento
+($A(v_{fail})$, 60 a 75% de $A_0$), e a carga usa a área do vento do momento (`Fracture.tree_area_at`),
+não só a do estado guardado. Assim a árvore cai no mesmo `v_fail` de antes, com o vento subindo devagar
+ou chegando de repente (furacão). A primeira versão usava o estado guardado (um passo de atraso) e
+calibrava com $A = A_0(1-g)(\dots)$: no furacão de categoria 1 as árvores caíam com 30 m/s, e a carga
+quase não crescia entre 30 e 48 m/s. Vento que volta a subir depois de ter caído encontra a copa mais
+rala: a árvore aguenta um pouco mais na segunda rajada (é o efeito físico pedido).
+
+| Regra | Limiar | Origem |
+|---|---|---|
+| Copa começa a ralar | 26,8 m/s × (0,92 a 1,08) | escala EF, árvores, DOD 1; espalhamento **estimativa** |
+| Copa quase nua (95%) | 63,9 (folhosa) / 58,6 m/s (conífera) | escala EF, DOD 5; teto de 95% **estimativa** |
+| Galhos principais | 33,1 a 53 m/s, um a um | DOD 2; o teto 1,6× é **estimativa** |
+| Massa do galho | fração de madeira do modelo × massa da árvore | volume medido no modelo; densidade 850 kg/m³ (a da seção 6.3) |
+| Parte de folha do arrasto | 50% | **estimativa** |
+
+
 ## 7. Atmosfera (fase 4)
 
 Nada desta seção entra no vento nem no dano: é o que se vê e se ouve em volta. Os números têm fonte

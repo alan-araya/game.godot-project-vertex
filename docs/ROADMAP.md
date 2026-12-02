@@ -249,6 +249,37 @@ Ficou devendo (em ordem do que mais se nota):
 - A sombra da camada de nuvem não chega à cena; vista de cima (acima de 400 m) a tempestade é uma laje
   de topo bojudo, sem torre nem bigorna.
 
+### O que ainda parecia computação gráfica + pós-processamento por preset · dez/2026
+
+Feito (imagens `docs/media/cg-*.png` e `pos-rua-*.png`; medições em `docs/DESEMPENHO.md`, seção 10):
+
+- **Nuvem de detritos analítica** (`debris_sigma`): saia translúcida e granulada de ~3,8 vezes a largura
+  do funil no chão (EF3 e EF5), mais alta junto ao funil; bainha no EF5; a poeira do solver caiu de 1,5
+  para 0,5 e só acrescenta rastro e sombra.
+- **Tornado fraco**: o funil pendente fica opaco só ~14 m de cabeça de pressão para dentro da superfície
+  física (que não mudou: `funnel_radius` e `_test_funnel` iguais), serpenteia desde a ponta, e uma
+  coluna tênue de poeira liga o chão a ele.
+- **Lado de sombra do funil**: luz de preenchimento por difusão (duas correntes) com termo angular.
+- **Base**: segunda escala de células (311 m) e regiões mais claras e mais escuras (~2,6 km).
+- **De dentro do funil**: o centro deixou de ser névoa (núcleo oco ao quadrado no desenho), anéis na
+  face interna, relâmpago que acende o tubo inteiro.
+- **Chão**: cada camada de ruído vai para a média antes de serrilhar (sem grade de longe, sem arcos de
+  perto); manchas de terra mais escuras e de borda mole longe.
+- Scud que sobe sob a nuvem-parede, fenda clara que abraça a parede do lado do sol, face de cima em
+  patamares perto da borda.
+- **Pós-processamento por preset** (`SimConfig.POST`): `high` e `ultra` com SSAO alto, SSIL, penumbra
+  do sol e debanding; `--post=...` e o painel `G` para comparar.
+
+Ficou devendo:
+
+- O volume ficou mais caro (nuvem de detritos ~0,5 a 1 ms de raymarch numa vista próxima do EF5); o
+  `ultra` já estava no limite de 50 fps no EF5 antes disto.
+- A vista "de lado, de dentro do funil" continua névoa uniforme: a parede interna fica a 8 m e é lisa.
+- A sombra do funil no chão continua vindo só da caixa do solver (não há sombra acima de 128 m).
+- Scud e fenda clara são forma, sem dinâmica própria; a face de cima em patamares não tem torre.
+- As medições de custo do pós-processamento foram feitas com outro programa usando a GPU ao mesmo
+  tempo: as diferenças abaixo de ~0,7 ms não se resolvem.
+
 ## Depois do MVP
 
 O que vem a seguir, por ordem do que mais se nota:
@@ -286,6 +317,31 @@ O que vem a seguir, por ordem do que mais se nota:
   passando pelo vilarejo (o vento vira 180°), maré de tempestade e chuva.
 - Amostragem do vento nos corpos por um "gather" na GPU (enviar posições, ler de volta 16 KB) em vez
   da sonda de 4 m.
+
+### Árvores de modelos prontos · feita em 02/12/2026
+
+Imagens: [antes](media/arvores-antes.png), [calma](media/arvores-novas-calma.png),
+[vento](media/arvores-novas-vento.png), [copa raleando](media/arvores-copa-raleando.png),
+[galho quebrado](media/arvores-galho-quebrado.png), [tronco partido](media/arvores-tronco-partido.png),
+[vilarejo](media/arvores-vilarejo.png).
+
+- **Modelos**: "Oak tree" (massive-graphisme) e "Juniper" (evolveduk), CC BY 4.0, preparados por
+  `tools/blender/prep_tree.py` (sem passo manual): carvalho, álamo e arbusto saem do carvalho deformado,
+  a conífera do junípero com a folhagem copiada. 12 malhas de 2,6 a 3,1 mil triângulos, LOD 1 por
+  subconjunto de índices, 9,2 MB em `assets/trees` (6,0 MB de `.glb`). Sem os assets, o gerador antigo.
+- **Folhas que se soltam**: a copa rala de 26,8 m/s até quase nua no grau de dano 5; os cartões somem
+  sempre na mesma ordem e saem como partícula com o sprite do próprio atlas.
+- **Galhos que quebram**: 4 a 5 galhos principais por árvore saem um a um de 33,1 a 53 m/s, somem da
+  malha e viram corpos rígidos com a massa do modelo descontada da árvore.
+- **Área da copa** cai com o que se foi; a resistência é calibrada com a copa do `v_fail`. Dano agregado
+  (semente 7, `high`, 46 s): EF1 0% · EF2 30 → 29% · EF3 68 → 65% · EF4 82 → 82% · EF5 96 → 96%.
+- **Testes**: 131 → 146 verificações.
+
+Ficou devendo: a conífera é um junípero colunar (não há pinheiro de verdade); o álamo é o carvalho
+espremido (copa de carvalho em coluna); casca ainda lisa de perto (textura de 1024² esticada no tronco
+grosso, sem normal map no carvalho); o galho que sai deixa a junta aberta no tronco por um instante de
+visão próxima (não há tampa); o toco usa o corte por plano e a coroa de lascas de antes; só galhos
+principais viram corpo (os raminhos continuam partícula); nenhuma folha recebe sombra.
 
 ## Imagem e som
 

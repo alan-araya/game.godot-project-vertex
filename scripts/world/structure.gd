@@ -138,6 +138,9 @@ func evaluate(probe: WindProbe) -> Array[Piece]:
 		if not p.attached:
 			continue
 		p.peak_wind = maxf(p.peak_wind, speed)
+		# copa que rala: a área da árvore é a que sobra com este vento (Fracture.tree_area_at)
+		if p.kind == Piece.Kind.TREE and p.tree.has("area0"):
+			p.area = Fracture.tree_area_at(p.tree, speed)
 		var normal := p.body.global_basis * p.normal_local
 		var facing := absf(normal.dot(dir))
 		var load := Aero.attached_load(p, speed, facing, breached, pdef, normal.y)

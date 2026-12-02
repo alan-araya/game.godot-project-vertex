@@ -1,19 +1,31 @@
 class_name TreeBuilder
 extends RefCounted
-## Malhas de árvore geradas em código: tronco cônico com raízes aparentes, dois níveis
-## de galhos e folhagem em tufos (elipsoides de baixa contagem, amassados; o shader
-## recorta a silhueta).
+## Malhas de árvore. Duas origens, com a mesma API:
 ##
-## Toda malha é feita no tamanho nominal (altura H = 10 m, raio de copa R = 3 m, base na
+##  - **modelos prontos** (assets/trees/<espécie>_<variante>.glb + .json, preparados por
+##    tools/blender/prep_tree.py a partir dos modelos CC BY 4.0 de art_source/trees): casca
+##    e galhos do modelo, folhagem em cartões com o atlas de folha, galhos principais
+##    numerados (que se soltam) e um LOD mais leve para longe;
+##  - **gerador procedural** (o de antes): tronco cônico com raízes aparentes, dois níveis
+##    de galhos e folhagem em tufos. É a reserva quando o .glb/.json falta (os testes sem
+##    os assets e quem clonou sem eles continuam funcionando).
+##
+## Toda malha está no tamanho nominal (altura H = 10 m, raio de copa ~R = 3 m, base na
 ## origem) e o vilarejo a escala no MeshInstance3D. São VARIANTS malhas por espécie,
 ## reusadas por todas as árvores: o Godot instancia as iguais.
 ##
-## Superfície 0 = casca (bark.gdshader) · superfície 1 = folhagem (tree.gdshader).
-## Atributos que o balanço no vento usa:
+## Superfície 0 = casca · superfície 1 = folhagem (shaders em materials()).
+## Atributos que o balanço no vento usa (inc/tree_sway.gdshaderinc):
 ##   UV2.x   altura relativa (0 no chão, 1 no topo): a árvore verga com o quadrado dela
 ##   UV2.y   w1: peso do galho de 1º nível (0 no tronco, 0,5 na ponta e daí em diante)
 ##   COLOR   r = fase do galho de 1º nível · g = w2 (peso do galho de 2º nível e do tufo)
-##           b = fase do galho de 2º nível · a = 1
+##           b = fase do galho de 2º nível · a = número do galho principal / 16 (0 = não sai)
+## Só nos modelos:
+##   UV      o UV do modelo (textura da casca, atlas da folha)
+##   CUSTOM0 folha: x = profundidade na copa (0 miolo, 1 borda), y = sorteio fixo do cartão
+##           (a copa perde primeiro os cartões de valor baixo: `leaf_loss`)
+##           casca: x = 1 no galho fino que sai do LOD 1
+## Só no gerador procedural:
 ##   UV      casca: x em volta do galho (0..1), y ao longo (m)
 ##           folhagem: x = profundidade na copa (0 miolo, 1 casca) · y = tom do tufo
 
@@ -22,12 +34,32 @@ enum Species { OAK, POPLAR, CONIFER, SHRUB }
 const H := 10.0
 const R := 3.0
 const VARIANTS := 3
+const ASSET_DIR := "res://assets/trees/"
+const SPECIES_FILES: Array[String] = ["oak", "poplar", "conifer", "shrub"]
+## LOD 1 (sem os galhos finos e com 40% menos cartões): a chave do Godot é o erro, em
+## metros da malha, que vira um pixel; 0,06 troca por volta de 40 a 50 m (medido).
+const LOD1_KEY := 0.06
+## fração dos cartões que o LOD 1 deixa de fora (sorteio independente do de `leaf_loss`)
+const LOD1_CARD_DROP := 0.4
+## cartões nominais da copa procedural (para as partículas de folha na mesma medida)
+const PROCEDURAL_CARDS := 120
+
+const SH_BARK := preload("res://shaders/spatial/bark.gdshader")
+const SH_LEAF := preload("res://shaders/spatial/tree.gdshader")
+const SH_BARK_MODEL := preload("res://shaders/spatial/tree_bark.gdshader")
+const SH_LEAF_MODEL := preload("res://shaders/spatial/tree_leaf.gdshader")
+
+## false = ignora os modelos e usa só o gerador (testes do caminho de reserva)
+static var use_models := true
 
 static var _cache: Dictionary = {}
 ## eixo do tronco de cada malha ({pts, radii}) e a malha só da casca (para o toco)
 static var _trunks: Dictionary = {}
 static var _stumps: Dictionary = {}
 static var _trunk_tmp: Dictionary = {}
+## modelo carregado por chave: {mesh, meta, limbs: [ArrayMesh]} ou {} (não há)
+static var _models: Dictionary = {}
+static var _materials: Dictionary = {}
 static var _ico_dirs := PackedVector3Array()
 static var _ico_faces := PackedInt32Array()
 static var _ico_base_faces := PackedInt32Array()
@@ -37,8 +69,84 @@ static var _ico_base_faces := PackedInt32Array()
 static func mesh(species: Species, variant: int) -> ArrayMesh:
 	var key := species * 16 + variant
 	if not _cache.has(key):
-		_cache[key] = _build(species, variant)
+		var model := _model(species, variant)
+		_cache[key] = model.mesh if not model.is_empty() else _build(species, variant)
 	return _cache[key]
+
+
+## Esquece tudo o que foi carregado ou gerado (testes que trocam `use_models`).
+static func reset() -> void:
+	_cache.clear()
+	_trunks.clear()
+	_stumps.clear()
+	_models.clear()
+	_materials.clear()
+
+
+## A espécie/variante vem de um modelo pronto (e não do gerador)?
+static func has_model(species: Species, variant: int) -> bool:
+	return not _model(species, variant).is_empty()
+
+
+## Dados do .json do modelo ({} no gerador): eixo do tronco, galhos principais
+## (`limbs`: id, base, dir, length, radius, com, mass, wood_share, cards, card_share),
+## `cards`, `crown_radius`, `wood_mass`, triângulos.
+static func meta(species: Species, variant: int) -> Dictionary:
+	var model := _model(species, variant)
+	return model.meta if not model.is_empty() else {}
+
+
+## Galhos principais que se soltam (lista do .json; vazia no gerador).
+static func limbs(species: Species, variant: int) -> Array:
+	return meta(species, variant).get("limbs", [])
+
+
+## Malha só do galho principal `id` (1..n), com as folhas dele, no tamanho nominal e na
+## posição que ele ocupa na árvore. Sem balanço (os canais vêm zerados).
+static func limb_mesh(species: Species, variant: int, id: int) -> ArrayMesh:
+	var model := _model(species, variant)
+	if model.is_empty():
+		return null
+	return model.limbs.get(id, null)
+
+
+## Cartões de folha da copa (o gerador conta um número nominal).
+static func card_count(species: Species, variant: int) -> int:
+	var m := meta(species, variant)
+	return int(m.get("cards", PROCEDURAL_CARDS))
+
+
+## Materiais [casca, folhagem] da espécie/variante: um por textura (o álamo e o arbusto
+## usam o do carvalho), compartilhados por todas as árvores; a cor é uniform de instância.
+static func materials(species: Species, variant: int) -> Array[ShaderMaterial]:
+	var m := meta(species, variant)
+	var tex: Dictionary = m.get("textures", {})
+	var key: String = tex.get("bark", "procedural")
+	if not _materials.has(key):
+		var bark := ShaderMaterial.new()
+		var leaf := ShaderMaterial.new()
+		if tex.is_empty():
+			bark.shader = SH_BARK
+			leaf.shader = SH_LEAF
+		else:
+			bark.shader = SH_BARK_MODEL
+			leaf.shader = SH_LEAF_MODEL
+			bark.set_shader_parameter("bark_albedo", load(ASSET_DIR + str(tex.bark)))
+			if tex.has("bark_normal"):
+				bark.set_shader_parameter("bark_normal", load(ASSET_DIR + str(tex.bark_normal)))
+				bark.set_shader_parameter("has_normal", true)
+			leaf.set_shader_parameter("leaf_albedo", load(ASSET_DIR + str(tex.leaf)))
+			var mean: Array = m.get("leaf_mean", [0.16, 0.18, 0.13])
+			var lin := Color(mean[0], mean[1], mean[2]).srgb_to_linear()
+			leaf.set_shader_parameter("leaf_mean", Vector3(lin.r, lin.g, lin.b))
+			# a cor média da textura da casca, linear: a cor de instância passa a ser a cor média
+			# da casca desenhada (a padrão do vilarejo dá o mesmo tom da casca procedural)
+			var bm: Array = m.get("bark_mean", [0.25, 0.19, 0.14])
+			var bl := Color(bm[0], bm[1], bm[2]).srgb_to_linear()
+			bark.set_shader_parameter("bark_ref", Vector3(bl.r, bl.g, bl.b))
+		var pair: Array[ShaderMaterial] = [bark, leaf]
+		_materials[key] = pair
+	return _materials[key]
 
 
 ## Centro e raio do tronco na altura `y` (m, no tamanho nominal da malha).
@@ -50,18 +158,126 @@ static func trunk_at(species: Species, variant: int, y: float) -> Dictionary:
 	return {"center": _path_point(path, y), "radius": _path_radius(path, y)}
 
 
+# ---- modelos prontos ------------------------------------------------------------------
+
+static func _model(species: Species, variant: int) -> Dictionary:
+	var key := species * 16 + variant
+	if not _models.has(key):
+		_models[key] = _load_model(species, variant) if use_models else {}
+	return _models[key]
+
+
+static func _load_model(species: Species, variant: int) -> Dictionary:
+	var base := ASSET_DIR + "%s_%d" % [SPECIES_FILES[species], variant]
+	if not FileAccess.file_exists(base + ".json") or not ResourceLoader.exists(base + ".glb"):
+		return {}
+	var meta_data = JSON.parse_string(FileAccess.get_file_as_string(base + ".json"))
+	var scene := load(base + ".glb") as PackedScene
+	if not (meta_data is Dictionary) or scene == null:
+		push_warning("TreeBuilder: modelo %s ilegível, usando o gerador" % base)
+		return {}
+	var root := scene.instantiate()
+	var tree_mesh: ArrayMesh = null
+	var limb_meshes := {}
+	for node in root.find_children("*", "MeshInstance3D", true, false):
+		var mi := node as MeshInstance3D
+		if mi.name == &"tree":
+			tree_mesh = _rebuild(mi.mesh, true)
+		elif String(mi.name).begins_with("limb_"):
+			limb_meshes[int(String(mi.name).trim_prefix("limb_"))] = _rebuild(mi.mesh, false)
+	root.free()
+	if tree_mesh == null or tree_mesh.get_surface_count() < 2:
+		push_warning("TreeBuilder: %s.glb sem a malha 'tree' de duas superfícies" % base)
+		return {}
+	var m: Dictionary = meta_data
+	# eixo do tronco do .json (coordenadas do Godot, y = altura da fatia)
+	var pts := PackedVector3Array()
+	var radii := PackedFloat32Array()
+	for k in (m.trunk.pts as Array).size():
+		var q: Array = m.trunk.pts[k]
+		pts.append(Vector3(q[0], q[1], q[2]))
+		radii.append(float(m.trunk.radii[k]))
+	_trunks[species * 16 + variant] = {"pts": pts, "radii": radii}
+	for limb: Dictionary in m.limbs:
+		for f in ["base", "dir", "com"]:
+			var a: Array = limb[f]
+			limb[f] = Vector3(a[0], a[1], a[2])
+	return {"mesh": tree_mesh, "meta": m, "limbs": limb_meshes}
+
+
+## Copia as superfícies importadas num ArrayMesh próprio: sem compressão, casca antes da
+## folha, com a folga de caixa do balanço e (na árvore) o LOD 1 feito aqui, como subconjunto
+## de índices da mesma malha (o LOD automático da importação estraga cartão com alpha).
+static func _rebuild(src: Mesh, with_lod: bool) -> ArrayMesh:
+	var out := ArrayMesh.new()
+	var order: Array[int] = []
+	for s in src.get_surface_count():
+		order.append(s)
+	# a casca tem CUSTOM0.y = 0 em todo vértice; a folha, o sorteio do cartão
+	if order.size() == 2 and _is_leaf_surface(src.surface_get_arrays(0)):
+		order.reverse()
+	for s in order:
+		var arrays := src.surface_get_arrays(s)
+		var lods := {}
+		if with_lod:
+			lods[LOD1_KEY] = _lod1_indices(arrays, _is_leaf_surface(arrays))
+		var flags := Mesh.ARRAY_CUSTOM_RG_FLOAT << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT
+		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], lods, flags)
+	out.custom_aabb = AABB(Vector3(-R * 2.2, -0.6, -R * 2.2), Vector3(R * 4.4, H * 1.25, R * 4.4))
+	return out
+
+
+static func _is_leaf_surface(arrays: Array) -> bool:
+	var c0 = arrays[Mesh.ARRAY_CUSTOM0]
+	if c0 == null:
+		return false
+	var c: PackedFloat32Array = c0
+	for k in range(1, c.size(), 2):
+		if c[k] > 0.0:
+			return true
+	return false
+
+
+## Índices do LOD 1: fora os galhos finos (casca com CUSTOM0.x = 1) e uma fração fixa dos
+## cartões (escolhida por um hash do sorteio do cartão, não pela ordem de `leaf_loss`:
+## a copa rala no mesmo ritmo nos dois níveis).
+static func _lod1_indices(arrays: Array, leaf: bool) -> PackedInt32Array:
+	var idx: PackedInt32Array = arrays[Mesh.ARRAY_INDEX]
+	var c: PackedFloat32Array = arrays[Mesh.ARRAY_CUSTOM0]
+	var out := PackedInt32Array()
+	for t in range(0, idx.size(), 3):
+		var v := idx[t]
+		var drop: bool
+		if leaf:
+			drop = lod1_drops_card(c[v * 2 + 1])
+		else:
+			drop = c[v * 2] > 0.5
+		if not drop:
+			out.append_array(PackedInt32Array([idx[t], idx[t + 1], idx[t + 2]]))
+	return out
+
+
+static func lod1_drops_card(r: float) -> bool:
+	return fposmod(r * 7.31 + 0.13, 1.0) < LOD1_CARD_DROP
+
+
 ## Só a superfície da casca da mesma malha: é o que o toco desenha (cortado no shader).
 static func stump_mesh(species: Species, variant: int) -> ArrayMesh:
 	var key := species * 16 + variant
 	if not _stumps.has(key):
 		var full := mesh(species, variant)
 		var m := ArrayMesh.new()
-		m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, full.surface_get_arrays(0))
+		var arrays := full.surface_get_arrays(0)
+		var flags := 0
+		if arrays[Mesh.ARRAY_CUSTOM0] != null:
+			flags = Mesh.ARRAY_CUSTOM_RG_FLOAT << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT
+		m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, flags)
 		m.custom_aabb = full.custom_aabb
 		_stumps[key] = m
 	return _stumps[key]
 
 
+## Triângulos no nível principal (LOD 0) de todas as superfícies.
 static func triangle_count(m: ArrayMesh) -> int:
 	var total := 0
 	for s in m.get_surface_count():
@@ -332,7 +548,7 @@ static func _tube(d: Dictionary, pts: PackedVector3Array, radii: PackedFloat32Ar
 			d.n.append(radial)
 			d.uv.append(Vector2(float(s) / sides, along))
 			d.uv2.append(Vector2(clampf(p.y / H, 0.0, 1.0), lerpf(w1[0], w1[1], f)))
-			d.c.append(Color(p1, lerpf(w2[0], w2[1], f), p2, 1.0))
+			d.c.append(Color(p1, lerpf(w2[0], w2[1], f), p2, 0.0))
 	var ring := sides + 1
 	for i in n - 1:
 		for s in sides:
@@ -362,7 +578,7 @@ static func _tuft(d: Dictionary, rng: RandomNumberGenerator, center: Vector3, ra
 		d.n.append(normal)
 		d.uv.append(Vector2(clampf(rel.length(), 0.0, 1.0), tone))
 		d.uv2.append(Vector2(clampf(p.y / H, 0.0, 1.0), 0.5))
-		d.c.append(Color(p1, w2, p2, 1.0))
+		d.c.append(Color(p1, w2, p2, 0.0))
 	for k in _ico_faces:
 		d.i.append(base + k)
 	# ramos menores espetados no tufo (icosaedros de 20 faces): quebram o contorno de bola
@@ -381,7 +597,7 @@ static func _tuft(d: Dictionary, rng: RandomNumberGenerator, center: Vector3, ra
 			d.n.append((dir * 0.5 + out * 0.25 + rel.normalized() * 0.25).normalized())
 			d.uv.append(Vector2(clampf(rel.length(), 0.0, 1.0), sat_tone))
 			d.uv2.append(Vector2(clampf(p.y / H, 0.0, 1.0), 0.5))
-			d.c.append(Color(p1, w2 * 1.3, p2, 1.0))
+			d.c.append(Color(p1, w2 * 1.3, p2, 0.0))
 		for j in _ico_base_faces:
 			d.i.append(sat_base + j)
 
@@ -416,7 +632,7 @@ static func _skirt(d: Dictionary, rng: RandomNumberGenerator, at: Vector3, heigh
 			d.n.append(slope)
 			d.uv.append(Vector2(clampf(0.35 + 0.65 * float(rings[ri][0]), 0.0, 1.0) if ri < 3 else 0.15, tone))
 			d.uv2.append(Vector2(clampf(p.y / H, 0.0, 1.0), 0.5 * minf(1.0, float(rings[ri][0]) * 2.0)))
-			d.c.append(Color(p1, w2 * float(rings[ri][0]) if ri < 3 else 0.0, _hash(k * 1.7 + tone * 31.0), 1.0))
+			d.c.append(Color(p1, w2 * float(rings[ri][0]) if ri < 3 else 0.0, _hash(k * 1.7 + tone * 31.0), 0.0))
 	var ring := segments + 1
 	for ri in rings.size() - 1:
 		for s in segments:
