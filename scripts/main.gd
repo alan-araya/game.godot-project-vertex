@@ -329,6 +329,9 @@ func _ready() -> void:
 	compositor.compositor_effects = [volume]
 	if not args.has("no-volume"):
 		camera.compositor = compositor
+	else:
+		# sem o volume não há a névoa dele: volta a do Environment
+		world.environment.fog_enabled = true
 
 	# ---- HUD ---------------------------------------------------------------------
 	hud = Hud.new()
@@ -569,7 +572,9 @@ func _camera_view(cam_name: String) -> Array:
 		"chase":
 			return [model.center + Vector3(-95.0, 14.0, 70.0), model.center + Vector3(0.0, 30.0, 0.0), true]
 		"top":
-			return [Vector3(0.0, 330.0, 60.0), Vector3(0.0, 0.0, 0.0), false]
+			# abaixo do fundo da nuvem-parede (~100 m quando o tornado passa): a 330 m a câmera
+			# ficava dentro da camada de nuvem, que agora é opaca
+			return [Vector3(0.0, 95.0, 30.0), Vector3(0.0, 0.0, 0.0), false]
 		"close":
 			return [Vector3(38.0, 9.0, 44.0), Vector3(0.0, 9.0, 0.0), false]
 		"trees":
@@ -843,6 +848,7 @@ func _process(delta: float) -> void:
 		panel.self_test()
 	_lightning(delta)
 	volume.sync_model(model)
+	world.set_overcast(model.mode == 1)
 	volume.post_time = sim_time
 	volume.flash = _flash
 	RenderingServer.global_shader_parameter_set(&"wind_time", sim_time)

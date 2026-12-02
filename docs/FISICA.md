@@ -174,9 +174,68 @@ Consequências que o simulador reproduz sem nenhum ajuste artístico:
   chão quando $V_{max} \gtrsim \sqrt{g\,z_{base}/1{,}571}\,/\,0{,}884$ (41,9 m/s com a base a 220 m);
 - baixar a base da nuvem (ar mais úmido) engorda o funil.
 
-Dentro da caixa o condensado relaxa para esse equilíbrio (3 1/s para formar, 0,7 1/s para evaporar) e é
-carregado pelo vento, com a borda rasgada por ruído. Acima da caixa o raymarch avalia a mesma condição
-analiticamente. **Teste**: `_test_funnel`.
+A condição está escrita uma vez só em GLSL (`cs_funnel()` em `inc/cloud_shape.glslinc`, na forma
+$z \ge z_{base} - \Delta p / (\rho g)$) e é usada pelo solver e pelo raymarch. Dentro da caixa o
+condensado relaxa para esse equilíbrio (3 1/s para formar, 0,7 1/s para evaporar) e é carregado pelo
+vento. O raymarch desenha a superfície analítica no volume inteiro e usa o condensado do solver como
+perturbação da borda (seção 3.1). **Teste**: `_test_funnel`.
+
+### 3.1 O que é físico e o que é arte no volume (reforma de dez/2026)
+
+A imagem das nuvens foi refeita contra referências (`docs/pesquisa/07-referencias-visuais.md`). O
+critério foi manter a física onde ela existe e dizer com todas as letras onde não existe.
+
+**Físico** (tem fórmula e teste):
+
+- a superfície do funil, pela condição acima, com os subvórtices; por isso o EF0 e o EF1 têm só um
+  cone curto pendurado na nuvem e o funil só toca o chão a partir de ~42 m/s;
+- a velocidade com que o detalhe gira em volta do eixo: a velocidade angular do próprio modelo
+  (Vatistas), $\Omega(\rho) = 1{,}25\,V_{max} / (R\sqrt{1+\rho^4})$: corpo rígido no núcleo e $1/r^2$ fora,
+  o que estica as feições em espiral;
+- a poeira e o pó de destroço (campo do solver), e a perturbação que o solver faz na borda do funil.
+
+**Aproximação de transporte de luz** (fórmulas de render, não medidas; guia §7.4): extinção de
+0,17 1/m no condensado (livre caminho médio de ~6 m, nuvem densa), albedo 0,86, sombra até o sol em 4
+amostras, oitavas de espalhamento múltiplo (Wrenninge 2013), fase de Henyey-Greenstein dupla
+(g = 0,4 e −0,3), borda "powder" e oclusão do ambiente pela profundidade dentro da nuvem.
+
+**Arte** (parâmetros de aparência, sem fonte física; quase todos no painel `G`):
+
+| O quê | Onde | Valor | De onde veio |
+|---|---|---|---|
+| Nuvem-parede: rebaixamento | `look.wall_drop` | 38% da altura da base (84 m), menor em tornado fraco | guia §1.2: 1/4 a 1/2, estimado em fotos |
+| Nuvem-parede: raio | `look.wall_radius` | 4·R0 + 60 m (100 a 250 m) | "pelo menos 3× o funil" |
+| Cauda, degrau do mesociclone, lóbulos | `cs_wall()` | 0,55 e 0,2 do rebaixamento | fotos 4 e 6 do guia |
+| Borda da tempestade e fenda clara | `cs_slot()`, `look.slot` | 1,9 raio da parede + 60 m do eixo, do lado do sol | guia §1.5 |
+| Relevo da base | `cs_deck()` | bojos de até ~40 m para baixo | guia §1.1 (±30–80 m) |
+| Erosão da borda | `u.ragged`, `cs_funnel_erosion()` | até ~1 escala de borda (6 a 22 m) no funil, 40 m na parede | guia §7.2 |
+| Movimento do ruído | `cs_flow_noise()` | duas fases de 4 s; subida de 30% do giro | guia §7.3 e §4 (hipótese) |
+| Núcleo oco | `u.hollow`, `cs_hollow()` | 95% vazio dentro de 50% do raio do funil | relatos de Keller (1928) e Hall |
+| Curvatura do eixo | `look.bend` | até 12 m (19 m no EF1), só acima de 100 m | guia §2.3 |
+| "Prato" | `CS_DISH_*` | superfície levantada 45 m onde a cabeça de pressão < 30 m | evita o disco liso junto à base |
+| Névoa | `look.haze`, `haze_near` | 0,9 1/km, altura de escala 300 m; escura até 450 m | calibrada pelas razões do guia §3.7 |
+| Cortina de chuva | `look.rain_curtain` | 1,3 1/km num semiespaço oposto ao sol | guia §1.6: "pode ser uma faixa de extinção" |
+| Furacão: névoa e scud | `_pack_params`, `scud_hurricane()` | 2,2 a 7,5 1/km em bandas; scud a 1,4× o vento a 10 m | guia §6 (sem foto de chão) |
+
+O "prato" merece nota: a condição física dá um funil que alarga sem limite ao chegar à base (o lado
+direito da desigualdade vai a zero). É real, mas na cena virava um disco liso de borda dura. Onde a
+cabeça de pressão é menor que 30 m (acima de $z_{base} - 30$ m, longe do eixo) a superfície é levantada
+para dentro da camada de nuvem; abaixo disso ela é exatamente a de `TornadoModel.funnel_radius()`.
+
+**Razões de luminância medidas** nos PNG (EF3, `high`, mesma cena dos dois lados; sRGB → linear),
+contra as metas do guia §3.7:
+
+| Razão | Meta | Medido |
+|---|---|---|
+| faixa do horizonte : base | 15 (8 a 25) | 14,7 |
+| funil de frente : base | 6 a 9 | 7,9 |
+| funil de frente : funil em contraluz | 10 a 30 (mínimo 5) | 8,7 (abaixo da meta de 10, acima do mínimo) |
+| funil em contraluz : faixa do horizonte | ≤ 0,1 | 0,06 |
+| funil em contraluz ≤ base | sim | sim (0,044 contra 0,049) |
+| funil de frente : faixa do horizonte | 0,4 a 0,6 | 0,54 |
+| cortina de chuva : faixa do horizonte | 0,3 a 0,5 | 0,48 |
+| flanco da nuvem-parede voltado para a fenda : base | 2 a 3 | 2,0 |
+| lado claro : lado de sombra do funil, luz lateral | 1,5 a 3 | 6,0 (fora: o lado de sombra fica escuro demais) |
 
 **Poeira**: levantada do chão onde o vento passa de 16 m/s, com fluxo $\propto u^2 (u - u_t)$
 (saltação, Bagnold), e caindo a 1,5 m/s.
@@ -482,6 +541,9 @@ ou estão marcados como estimativa.
 - Os enfeites da peça que quebra são repartidos entre as tábuas em fatias retas; o vidro não vira caco
   solto (só partícula) e a cobertura da entrada vai inteira para uma tábua.
 - O vidro quebra por um limiar de vento por peça, sem distinguir barlavento de sotavento.
+- A estrutura da tempestade em volta do funil (nuvem-parede, cauda, fenda clara, cortina de chuva,
+  relevo da base) é cenário desenhado, não resolvido: ver a tabela da seção 3.1. A sombra da camada de
+  nuvem não chega à cena.
 - Onde chove e quando cai granizo é cenário (não há microfísica de nuvem); a chuva atravessa telhados;
   o raio não escolhe o ponto mais alto nem causa dano.
 

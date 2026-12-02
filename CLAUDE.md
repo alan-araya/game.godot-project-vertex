@@ -111,8 +111,10 @@ TornadoModel (CPU)  ──parâmetros──▶  WindSim (GPU, 60 passos/s)  ─�
   **relaxa para o alvo** (`wind_forces.comp`, "nudging") e acrescenta o que o modelo não tem
   (obstáculos, turbulência, advecção). Longe do eixo o relaxamento é fraco e o solver manda.
 - **Funil visível = física, não arte**. Condensa onde `déficit de pressão ≥ ρ·g·(z_base − z)`. Essa
-  condição aparece em três lugares que têm de concordar: `dens_sources.comp` (dentro da caixa),
-  `funnel_density()` em `volume_march.comp` (acima da caixa, analítico) e `TornadoModel.funnel_radius()`.
+  condição aparece em dois lugares que têm de concordar: `cs_funnel()` em
+  `shaders/compute/inc/cloud_shape.glslinc` (incluído por `dens_sources.comp` e por `volume_march.comp`:
+  antes eram duas cópias) e `TornadoModel.funnel_radius()`. O que é arte em volta dela (nuvem-parede,
+  erosão da borda, núcleo oco, fenda clara, névoa) está em `docs/FISICA.md`, seção 3.1.
 - **Vento → CPU**. `wind_probe.comp` reduz a velocidade para 64×32×64 e `WindProbe` lê de volta com
   `texture_get_data_async` a cada 3 frames (atraso medido: 0 a 2 passos). As forças nos corpos rígidos
   saem daí, não do modelo; o modelo só responde fora da caixa e antes da primeira leitura.
@@ -141,9 +143,16 @@ TornadoModel (CPU)  ──parâmetros──▶  WindSim (GPU, 60 passos/s)  ─�
   `glass_broken`, e a casa passa a `breached`) e a **árvore partida** (`Fracture.tree_mode` decide na
   criação entre tronco e raiz; `Fracture.snap_tree` deixa um toco estático e corta o desenho da mesma
   malha no shader da casca com `trunk_cut`).
-- **Desenho**. `WindVolumeEffect` é um `CompositorEffect` pós-transparente: raymarch em três trechos
-  (caixa da simulação, funil analítico acima dela, camada de nuvem) → filtro temporal → composição no
-  buffer HDR. Partículas (`debris.gdshader`) e materiais (`ground`, `tree`, `bark`) amostram `wind_vel`.
+- **Desenho**. `WindVolumeEffect` é um `CompositorEffect` pós-transparente: raymarch → filtro temporal →
+  composição no buffer HDR. O volume inteiro (funil, nuvem-parede, base da nuvem, scud) sai de **uma
+  função de densidade** (`inc/cloud_shape.glslinc` + `cloud_fine()` em `volume_march.comp`), analítica,
+  com o ruído de nuvem `WindSim.cloud_tex` (Perlin-Worley 96³, `cloud_noise_gen.comp`). Dentro da caixa
+  o condensado do solver entra como **perturbação** da borda (diferença para `cs_equilibrium()`), com
+  peso que cai a zero sob o topo da caixa: não há emenda em y = 128 m. A poeira só existe no solver.
+  A luz do condensado é toda analítica (sombra até o sol em 4 amostras de `cloud_coarse()`, sombra da
+  camada de nuvem por `deck_sun()`, ambiente vindo do horizonte); a `shadow_tex` do solver só entra
+  para a poeira (canal b) e para a cena. A névoa de distância é `atmosphere()` em
+  `inc/volume_common.glslinc`, aplicada na composição à cena e ao céu. Partículas (`debris.gdshader`) e materiais (`ground`, `tree`, `bark`) amostram `wind_vel`.
 - **Materiais da cena (`shaders/spatial/`)**. Tudo procedural, sem textura em disco: `siding` (ripas),
   `shingles` (telha), `masonry` (concreto e tijolo), `wood` (cerca, poste, caixote), `opening` (janela e
   porta numa caixa só), `paint` (cor lisa), `ground`, `tree` + `bark`. Todos incluem
@@ -346,3 +355,32 @@ levantamento bruto (6 arquivos, com fontes e o que não foi confirmado). `docs/R
 40. **O clarão do relâmpago no volume tem direção** (`VolumeParams.flash_dir`, `flash_light()` em
     `volume_common.glslinc`). O termo antigo, um branco uniforme somado em todo o volume, estourava o
     funil: não volte a somar `flash` sem o fator de face e de oclusão.
+43. **A forma do condensado mora em `inc/cloud_shape.glslinc` e é parametrizada por macros `CS_*`** que
+    quem inclui define antes (`dens_sources.comp` a partir de `SimParams`, `volume_march.comp` a partir
+    de `VolumeParams`). Mexeu na superfície do funil (`cs_funnel`, `cs_head`), mexa em
+    `TornadoModel.funnel_radius()`; mexeu em `cs_equilibrium()` ou `cs_hollow()`, os dois shaders mudam
+    juntos (é o que mantém a perturbação do solver centrada em zero). `K_COND` (0,17 1/m) continua
+    duplicado em `wind_common.glslinc` e `volume_common.glslinc`.
+44. **`inside_clear` ficou desligado (padrão 1,0).** Era a muleta de desenhar o volume com 30% da
+    densidade com a câmera dentro do funil. Agora o funil é um tubo: `cs_hollow()` tira 95% do condensado
+    no eixo (chave `hollow` de `WindSim.u`, vale para o solver e para o raymarch) e `dens_sources.comp`
+    tira a poeira do núcleo. `WindVolumeEffect.interior_gain()` continua existindo (o teste usa) e
+    devolve 1 com o padrão.
+45. **A névoa de distância é a do volume, não a do `Environment`** (`fog_enabled = false` em
+    `world_env.gd`; só religa com `--no-volume`). `atmosphere()` roda na composição com a profundidade
+    cheia. As cores do horizonte estão em três lugares que têm de concordar: `WorldEnv.FOG_COLOR` e
+    `HORIZON_GAIN` (céu, `storm_sky.gdshader`), `WindVolumeEffect.fog_color` / `horizon_color` (névoa) e
+    os padrões dos uniforms do shader de céu. Material transparente novo não recebe névoa própria: é
+    enevoado junto com o que está atrás dele.
+46. **A tempestade tem lado.** A borda da nuvem (`cs_slot`), a fenda clara, a cauda e a cortina de chuva
+    são posicionadas em relação a `SimConfig.SUN_DIR` e ao centro do vórtice: o sol baixo entra por baixo
+    da base pelo lado aberto. Girar o sol gira a tempestade. A sombra da camada de nuvem **não** chega à
+    cena (o `DirectionalLight3D` não sabe dela); com o sol a 19° o vilarejo fica mesmo em luz.
+47. **Ruído Worley no deslocamento de superfície: o sinal importa.** A textura vale 1 no centro da
+    célula. A nuvem tem de estufar no centro e afundar na borda (`0.5 - n`): com o sinal trocado as bordas
+    das células viram cristas finas e a base fica com "veias". E a oclusão do ambiente usa a
+    profundidade em relação à forma lisa (`erosion + d_e`): sem isso os vincos acendem em vez de escurecer.
+48. **O raymarch só anda em quatro trechos** (caixa, cilindro do funil, cilindro da nuvem-parede, laje
+    da nuvem cortada na borda da tempestade), calculados em `main()` de `volume_march.comp`. Forma nova
+    que saia desses trechos é cortada com borda reta: aumente o trecho junto. A câmera `top` desceu para
+    95 m (a 330 m ficava dentro da nuvem, que agora é opaca).

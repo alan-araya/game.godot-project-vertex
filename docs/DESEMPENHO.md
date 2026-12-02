@@ -291,3 +291,50 @@ editor: preset escolhido pela GPU (`high`), nenhum erro, 134 a 183 fps durante a
   passo de vento juntos pesam 11 a 15 ms e os outros 2 a 5 ms. Com a tela a 60 Hz todo frame tem os dois.
 - Quatro frames de 40 a 58 ms em 17 execuções ficaram sem explicação.
 - As travadas do `present` na tela de 240 Hz deste notebook continuam lá.
+
+## 9. Reforma das nuvens (dez/2026)
+
+O volume passou de três trechos com luz barata (normal por gradiente + `shadow_tex`) para uma função
+de densidade única com luz por amostra (4 amostras de sombra até o sol, espalhamento múltiplo, névoa).
+Custa mais. Medido no `high` e no `ultra`, tela 0, tornado atravessando o vilarejo (`--profile=4
+--quit-after=30`), antes e depois alternados, leituras a partir de t = 8 s; a máquina varia ±10–20%.
+
+| | | Antes | Depois |
+|---|---|---|---|
+| **EF3 `high`** | fps: pior intervalo de 4 s / mediana | 132–136 / 168–181 | **149–164 / 165–177** |
+| | raymarch (ms) | 1,5 a 1,7 | 1,8 a 2,2 |
+| **EF5 `high`** | fps: pior intervalo / mediana | 109–116 / 120–146 | **115–118 / 132–144** |
+| | raymarch (ms) | 1,6 a 2,0 | 2,0 a 2,9 |
+| **EF5 `ultra`** | fps: pior intervalo / mediana | 58 / 62 (1 execução) | **67 / 68 (1 execução)** |
+| | raymarch (ms) | 2,0 a 2,9 | 2,1 a 3,2 |
+| Furacão 3 `high` | raymarch (ms) | n/m | 1,3 a 1,4 |
+
+A composição (com a névoa em resolução cheia) ficou em 0,4 ms e a sombra do solver (`wind:light`) em
+0,3 a 0,7 ms, como antes. Metas: até ~4,5 ms de raymarch + sombra + composição no `high`, pior
+intervalo acima de 75 fps no `high` e de 55 no `ultra`.
+
+Linhas `PERF` (depois):
+
+```
+ef3_1: PERF t=16.1s fps=165.5 sim=59.8 Hz volume=960x544 | cena 1.1 · wind:raymarch 2.0 · wind:volume_end 0.4 · render méd cpu 1.21 gpu 3.58 ms · fps int=165.9
+ef3_1: PERF t=24.1s fps=152.0 sim=60.0 Hz volume=960x544 | cena 1.1 · wind:raymarch 2.2 · wind:volume_end 0.4 · render méd cpu 1.04 gpu 3.82 ms · fps int=118.7
+ef5_1: PERF t=16.0s fps=132.7 sim=61.4 Hz volume=960x544 | cena 1.2 · wind:raymarch 2.5 · wind:volume_end 0.4 · render méd cpu 0.99 gpu 4.03 ms · fps int=142.2
+ef5_1: PERF t=24.0s fps=121.7 sim=59.8 Hz volume=960x544 | wind:velocity 3.5 · wind:density 1.3 · wind:light 0.4 · cena 1.3 · wind:raymarch 2.9 · wind:volume_end 0.4 · render méd cpu 0.88 gpu 4.64 ms · fps int=104.8
+ultra_ef5: PERF t=16.0s fps=72.7 sim=60.9 Hz volume=1056x600 | wind:velocity 7.8 · wind:density 1.3 · wind:light 0.6 · cena 1.3 · wind:raymarch 2.6 · wind:volume_end 0.4 · render méd cpu 1.01 gpu 4.47 ms · fps int=77.8
+ultra_ef5: PERF t=24.0s fps=68.2 sim=58.5 Hz volume=1056x600 | wind:velocity 7.8 · wind:density 1.3 · wind:light 0.6 · cena 1.5 · wind:raymarch 3.2 · wind:volume_end 0.4 · render méd cpu 0.94 gpu 5.13 ms · fps int=54.9
+```
+
+O que foi feito para caber:
+
+- **Salto de vazio**: o raio só anda em quatro trechos (caixa, cilindro do funil, cilindro da
+  nuvem-parede, laje da nuvem) e a laje é cortada na borda da tempestade; o passo cresce com a distância.
+- **Rejeição barata antes das texturas**: ponto abaixo da nuvem e fora do raio máximo do funil
+  (`funnel_reach`, sem `atan`) sai sem ler nada; a erosão só é lida perto da superfície.
+- **Luz só onde chega**: amostra tapada pela camada de nuvem não marcha até o sol; amostra só de
+  poeira usa a `shadow_tex` do solver em vez da marcha.
+- Sombra de 5 para 4 amostras, corte da transmissão de 1% para 2%, alcance de 4,5 para 3,2 km.
+- **Preset `ultra`: `steps` de 96 para 80.** Com 96 o EF5 caía a 47 fps e, abaixo de 60, o laço dá
+  dois passos de vento por frame (7,8 ms cada no `ultra`), o que derruba mais ainda.
+
+Com isso o `high` ficou dentro da meta (raymarch de até 2,9 ms no EF5) e o `ultra` acima de 55 fps.
+Uma medição intermediária, antes desses cortes, dava 3,6 a 6,1 ms no EF5 `high` e 36 a 47 fps no `ultra`.

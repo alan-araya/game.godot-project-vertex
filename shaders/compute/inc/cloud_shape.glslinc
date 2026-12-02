@@ -1,0 +1,225 @@
+// ---------------------------------------------------------------
+// Forma do condensado: UMA função para o volume inteiro (funil, nuvem-parede, base da
+// nuvem). O raymarch (volume_march.comp) desenha esta forma em todo lugar, com a mesma
+// erosão e a mesma luz dos dois lados do topo da caixa (y = 128 m): é o que impede a
+// emenda. O solver (dens_sources.comp) relaxa o condensado para a versão lisa dela
+// (cs_equilibrium · cs_hollow) e o raymarch usa a diferença como perturbação da borda.
+//
+// O que é FÍSICA: a superfície do funil. Condensa onde o déficit de pressão do vórtice
+// cobre a coluna de ar até a base da nuvem,
+//     déficit(r, z) >= rho · g · (z_base - z)    <=>    z >= z_base - déficit / (rho · g)
+// É a mesma condição de TornadoModel.funnel_radius() (os testes de _test_funnel conferem)
+// e a que dens_sources.comp usava; aqui ela aparece como a altura de condensação
+// z_c(r) = z_base - cabeça(r), com cabeça = déficit / (rho · g) em metros.
+//
+// O que é ARTE (parâmetros de aparência, sem fonte física; ver docs/FISICA.md):
+//   - a nuvem-parede, a cauda, o relevo da base e a fenda clara (cs_deck);
+//   - a erosão da borda por ruído e o movimento desse ruído (cs_flow_noise): o ruído é
+//     levado em volta do eixo com a velocidade angular do próprio modelo (Vatistas) e
+//     sobe, mas em duas fases que recomeçam, para a deformação não acumular;
+//   - o núcleo oco (cs_hollow) e a curvatura do eixo acima de 100 m (cs_axis);
+//   - o giro é suposto ciclônico (hand = +1 do modelo): o ruído gira no sentido do vento;
+//   - o "prato": onde a cabeça de pressão é menor que CS_DISH_HEAD a superfície física
+//     fica a poucos metros da base e viraria um disco liso; ali ela é levantada para
+//     dentro da camada de nuvem (só acima de z_base - CS_DISH_HEAD).
+//
+// Quem inclui define antes: sstep(), PI e as macros
+//   CS_CENTER (vec2)  CS_TILT (vec2)  CS_R0  CS_WIDEN  CS_BASE  CS_TIME
+//   CS_HEAD   cabeça de pressão do vórtice por unidade de déficit: ALOFT² · vmax² · I² / g (m)
+//   CS_SPIN   velocidade angular do núcleo: 1,2497 · vmax · I / R0 (rad/s; 1,2497 = sqrt(2) · ALOFT)
+//   CS_TORNADO (bool)  CS_HOLLOW  CS_RAGGED  CS_BEND (m)
+// com CS_FLOW (erosão): sampler3D cloud_tex
+// com CS_DECK (camada de nuvem): CS_DROP (m)  CS_RW (m)  CS_SLOT (m)  CS_SUNH (vec2)  CS_WIND (vec2)
+// ---------------------------------------------------------------
+
+// abaixo desta cabeça de pressão (m) a superfície do funil é levantada para dentro da nuvem
+#define CS_DISH_HEAD 30.0
+#define CS_DISH_LIFT 45.0
+// período de reinício do ruído levado pelo vento (s) e raio da curva do colarinho (m)
+#define CS_FLOW_T 4.0
+#define CS_COLLAR 34.0
+
+float cs_smax(float a, float b, float k) {
+	float h = max(k - abs(a - b), 0.0) / k;
+	return max(a, b) + h * h * k * 0.25;
+}
+
+vec2 cs_rot(vec2 v, float a) {
+	float c = cos(a);
+	float s = sin(a);
+	return vec2(v.x * c - v.y * s, v.x * s + v.y * c);
+}
+
+// Eixo do vórtice na altura y. Acima de ~100 m ganha uma curvatura lenta (arte: funil
+// real não é uma reta; item 15 da lista de docs/pesquisa/07). Dentro da caixa a
+// curvatura é desprezível (< 1 m), para o desenho não descolar do vento do solver.
+vec2 cs_axis(float y) {
+	vec2 c = CS_CENTER + CS_TILT * y;
+	if (y <= 100.0) return c;
+	float s = sstep(100.0, CS_BASE, y);
+	float a = CS_TIME * 0.11;
+	vec2 bend = vec2(sin(y * 0.021 + a) + 0.5 * sin(y * 0.047 - a * 1.7),
+		cos(y * 0.017 - a * 0.8) + 0.5 * sin(y * 0.039 + a * 1.3));
+	return c + bend * (s * s * CS_BEND);
+}
+
+// Cabeça de pressão (m) do vórtice principal a rho raios do eixo (Vatistas n = 2).
+float cs_head(float rho) {
+	return CS_HEAD * (PI * 0.5 - atan(rho * rho));
+}
+
+// Distância aproximada (m, positiva para dentro) à superfície física do funil.
+// `head` = déficit de pressão / (rho · g) no ponto (m).
+float cs_funnel(float y, float rho, float R, float head) {
+	float zc = CS_BASE - head + CS_DISH_LIFT * (1.0 - sstep(0.0, CS_DISH_HEAD, head));
+	float r2 = rho * rho;
+	float slope = CS_HEAD / R * 2.0 * rho / (1.0 + r2 * r2);
+	return (y - zc) * inversesqrt(1.0 + slope * slope);
+}
+
+// Raio (m) do funil na altura y pela mesma condição (0 se não chega nessa altura).
+float cs_funnel_radius(float y, float R) {
+	float k = max(CS_BASE - y, 0.0) / max(CS_HEAD, 1.0e-3);
+	if (k >= PI * 0.5 - 1.0e-3) return 0.0;
+	return R * sqrt(tan(PI * 0.5 - k));
+}
+
+// Núcleo oco: fração da densidade que sobra (1 na parede, 1 - CS_HOLLOW no eixo).
+// O funil real é um tubo com parede (relatos de Keller 1928 e Hall; no modelo de duas
+// células o ar desce pelo eixo). O raio do oco é 50% do raio do funil, no máximo 80% do
+// raio do núcleo; a parede interna é lisa (o ruído não entra aqui) e tem anéis fracos
+// que descem (Hall: "anéis empilhados"). Proporções: estimativa visual.
+float cs_hollow(float r, float y, float R) {
+	float rf = cs_funnel_radius(y, R);
+	float rh = min(0.5 * rf, 0.8 * R) * (1.0 + 0.09 * sin(y * 0.17 + CS_TIME * 2.3) + 0.05 * sin(y * 0.41 - CS_TIME * 1.1));
+	if (rh < 0.5 || r > rh) return 1.0;
+	// funil em corda (raio menor que ~6 m) é maciço: não sobra parede para um tubo
+	float core = (1.0 - sstep(0.72 * rh, rh, r)) * sstep(6.0, 14.0, rf);
+	// fecha dentro da camada de nuvem
+	core *= 1.0 - sstep(CS_BASE + 30.0, CS_BASE + 110.0, y);
+	return 1.0 - CS_HOLLOW * core;
+}
+
+// Escala da borda do funil (m): tornado pequeno tem borda fina, cunha tem borda mole.
+float cs_edge() {
+	return clamp(0.5 * CS_R0, 6.0, 22.0);
+}
+
+// A mesma escala limitada pelo raio do funil na altura y: a erosão não pode comer uma
+// corda de poucos metros (EF0-EF1).
+float cs_edge_at(float y, float R) {
+	float rf = cs_funnel_radius(y, R);
+	return min(cs_edge(), 0.35 * rf + 0.6);
+}
+
+// Meia largura (m) da passagem ar -> nuvem na borda do funil.
+float cs_funnel_soft() {
+	return 0.22 * cs_edge() + 1.2;
+}
+
+// Condensado de equilíbrio (0..1) do funil LISO, sem erosão: para onde o solver relaxa
+// (dens_sources.comp) e a referência contra a qual o raymarch mede o que o solver mudou.
+// `df` = cs_funnel(...).
+float cs_equilibrium(float df) {
+	float soft = 2.0 * cs_funnel_soft();
+	return sstep(-soft, soft, df);
+}
+
+#ifdef CS_FLOW
+// Ruído de erosão levado pelo escoamento: gira em volta do eixo com a velocidade angular
+// local do modelo (corpo rígido no núcleo, 1/r² fora: as feições se esticam em espiral) e
+// sobe. Duas fases defasadas de meio período, cada uma com a deformação limitada a ±T/2
+// e um deslocamento novo a cada ciclo (não repete no tempo). `scale` = período da textura (m).
+vec4 cs_flow_noise(vec2 dax, float y, float rho, float scale) {
+	float ph = CS_TIME / CS_FLOW_T;
+	float f0 = fract(ph);
+	float f1 = fract(ph + 0.5);
+	float k0 = floor(ph);
+	float k1 = floor(ph + 0.5);
+	float r2 = rho * rho;
+	float omega = CS_SPIN * inversesqrt(1.0 + r2 * r2);
+	// subida: ~30% da velocidade tangencial do núcleo (hipótese de trabalho do guia, §4)
+	float rise = 0.3 * omega * CS_R0;
+	float t0 = (f0 - 0.5) * CS_FLOW_T;
+	float t1 = (f1 - 0.5) * CS_FLOW_T;
+	float inv = 1.0 / scale;
+	vec2 a0 = cs_rot(dax, omega * t0);
+	vec2 a1 = cs_rot(dax, omega * t1);
+	vec3 q0 = vec3(a0.x, y - rise * t0, a0.y) * inv + fract(vec3(0.37, 0.61, 0.19) * k0);
+	vec3 q1 = vec3(a1.x, y - rise * t1, a1.y) * inv + fract(vec3(0.37, 0.61, 0.19) * k1) + 0.5;
+	float w0 = 1.0 - abs(2.0 * f0 - 1.0);
+	vec4 n = mix(textureLod(cloud_tex, q1, 0.0), textureLod(cloud_tex, q0, 0.0), w0);
+	// a mistura de dois ruídos independentes perde contraste no meio do ciclo: devolve
+	return (n - 0.5) * inversesqrt(w0 * w0 + (1.0 - w0) * (1.0 - w0)) + 0.5;
+}
+
+// Erosão (m) da borda do funil a partir do ruído levado pelo vento. A média é para dentro: o ruído rói a superfície física, não a
+// engorda. `n` = cs_flow_noise(..., cs_flow_scale()).
+float cs_funnel_erosion(vec4 n, float edge) {
+	return edge * CS_RAGGED * ((0.5 - n.g) * 0.75 + (0.5 - n.b) * 0.55 + (0.5 - n.a) * 0.4 + 0.2);
+}
+
+float cs_flow_scale() {
+	return 10.0 * cs_edge();
+}
+#endif
+
+#ifdef CS_DECK
+// Rumo da cortina de chuva e da cauda: o lado oposto ao céu aberto, girado 35°.
+vec2 cs_rain_dir() {
+	return cs_rot(-CS_SUNH, 0.61);
+}
+
+// Quanto a base desce em volta do eixo (0..1): nuvem-parede em bloco com lóbulos que
+// giram devagar, degrau largo do mesociclone e a cauda apontando para a chuva.
+float cs_wall(vec2 dax, float r) {
+	float ang = atan(dax.y, dax.x) + CS_TIME * 0.035;
+	float rw = CS_RW * (1.0 + 0.2 * sin(2.0 * ang + 1.0) + 0.12 * sin(3.0 * ang - 0.6));
+	float w = 0.8 * (1.0 - sstep(0.86 * rw, 1.16 * rw, r)) + 0.2 * (1.0 - sstep(1.3 * CS_RW, 2.8 * CS_RW, r));
+	vec2 td = cs_rain_dir();
+	float along = dot(dax, td);
+	float across = dot(dax, vec2(-td.y, td.x)) + 0.12 * along;
+	float tail = 0.55 * sstep(0.2 * CS_RW, CS_RW, along) * (1.0 - sstep(2.4 * CS_RW, 4.4 * CS_RW, along))
+		* exp(-across * across / (0.1 * CS_RW * CS_RW));
+	return max(w, tail);
+}
+
+// Distância horizontal (m) para além da borda da tempestade do lado do sol (positiva =
+// céu aberto): a fenda clara em ferradura, encostada na nuvem-parede. `rag` desloca a
+// borda (m).
+float cs_slot(vec2 dax, float rag) {
+	float along = dot(dax, CS_SUNH);
+	float across = dot(dax, vec2(-CS_SUNH.y, CS_SUNH.x));
+	return along - CS_SLOT + min(across * across / 700.0, 260.0) + rag;
+}
+
+// Céu aberto (0 = nuvem, 1 = aberto), com passagem larga: para a sombra da camada de nuvem.
+float cs_open(vec2 dax, float rag) {
+	return sstep(-50.0, 110.0, cs_slot(dax, rag));
+}
+
+// Distância (m, positiva para dentro) à face de baixo da camada de nuvem.
+// `wall` = cs_wall(dax, r) (quem chama calcula uma vez) e `n` = cs_deck_noise(p) (ou
+// vec4(0.5) na versão sem textura). Quem chama corta o
+// resultado (e o funil) na borda da tempestade com cs_slot_noisy: a borda é uma parede
+// esfarrapada, não uma rampa.
+float cs_deck(vec3 p, float wall, vec4 n) {
+	float billow = (n.r - 0.62) * 70.0 + (n.g - 0.45) * 26.0;
+	if (!CS_TORNADO) {
+		// furacão: teto baixo e contínuo, sem buraco nem parede
+		return p.y - (CS_BASE - 10.0 - billow * 0.6);
+	}
+	float base = CS_BASE + 14.0 - CS_DROP * wall - billow;
+	return p.y - base;
+}
+
+float cs_slot_noisy(vec2 dax, vec4 n) {
+	return cs_slot(dax, (n.b - 0.45) * 260.0 + (n.g - 0.45) * 90.0);
+}
+
+// Relevo da base: bojos de ~200, ~100 e ~50 m que derivam devagar com o vento.
+vec4 cs_deck_noise(vec3 p) {
+	vec2 q = cs_rot(p.xz - CS_WIND * (CS_TIME * 0.5), 0.3);
+	return textureLod(cloud_tex, vec3(q.x, p.y * 0.6 + CS_TIME * 1.5, q.y) / 830.0, 0.0);
+}
+#endif

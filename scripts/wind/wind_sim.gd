@@ -28,6 +28,7 @@ const TUNABLES: Array = [
 	["dust_rate", "poeira levantada", 0.0, 3.0], ["dust_wind", "vento que levanta poeira (m/s)", 4.0, 40.0],
 	["dust_fall", "queda da poeira (m/s)", 0.0, 6.0], ["dust_fade", "dissipação da poeira (1/s)", 0.0, 1.0],
 	["dust_base", "poeira na base do funil (1/s)", 0.0, 8.0],
+	["hollow", "núcleo oco do funil (0 = maciço)", 0.0, 0.98], ["ragged", "erosão da borda do funil", 0.0, 2.5],
 ]
 
 const MAX_PUFFS := 8
@@ -63,6 +64,11 @@ var u: Dictionary = {
 	# ela: daqui o valor vai para dens_sources.comp (este bloco), para o raymarch
 	# (WindVolumeEffect lê esta mesma chave) e para TornadoModel.funnel_radius (o HUD passa).
 	"cloud_base": SimConfig.CLOUD_BASE,
+	# Aparência do condensado (arte, não física; valem para o solver e para o raymarch, que
+	# usam a mesma função de forma, inc/cloud_shape.glslinc): quanto o eixo do funil é oco
+	# (0 = maciço) e a amplitude da erosão da borda por ruído.
+	"hollow": 0.95,
+	"ragged": 1.0,
 	# Sobre-relaxação da pressão (wind_sor.comp): 1 = Gauss-Seidel puro. Com poucas
 	# varreduras e a pressão do passo anterior como chute, o laço fica instável quando
 	# (omega - 1)^varreduras passa de ~0,35 (medido: docs/DESEMPENHO.md); 1,6 com 8
@@ -78,6 +84,8 @@ var curl_tex: RID
 var shadow_tex: RID
 var probe_tex: RID
 var noise_tex: RID
+## ruído de nuvem (Perlin-Worley + Worley): forma e erosão do condensado
+var cloud_tex: RID
 var obst_tex: RID
 var obst_size: Vector2i
 
@@ -110,6 +118,7 @@ func _init(p_kit: GpuKit, p_quality: Dictionary, p_model: TornadoModel) -> void:
 	var half := Vector3i(grid.x >> 1, grid.y >> 1, grid.z >> 1)
 
 	noise_tex = NoiseField.create(kit)
+	cloud_tex = NoiseField.create_cloud(kit)
 	vel = [_field(grid, "velA"), _field(grid, "velB")]
 	dens = [_field(grid, "densA"), _field(grid, "densB")]
 	# o Jacobi alterna entre duas texturas de pressão; o SOR grava no lugar e só usa uma
@@ -223,7 +232,7 @@ func _pack_params() -> PackedByteArray:
 		m.sub_phase, m.sub_orbit, m.sub_strength, u.gust,
 		u.cond_rate, u.dust_rate, u.dust_wind, u.dust_fall,
 		u.cond_fade, u.dust_fade, u.smoke_fade, float(_puffs.size()),
-		u.dust_base, u.sor_omega, 0.0, 0.0,
+		u.dust_base, u.sor_omega, u.hollow, u.ragged,
 	])
 	for i in MAX_PUFFS:
 		var p := _puffs[i] if i < _puffs.size() else Vector4.ZERO

@@ -21,7 +21,7 @@ layout(set = 0, binding = 0, std140) uniform SimParams {
 	vec4 sub;       // fase dos subvórtices (rad), raio da órbita / R, força / vmax, rajada (0..1)
 	vec4 dens;      // taxa de condensação (1/s), taxa de poeira, vento que levanta poeira (m/s), queda da poeira (m/s)
 	vec4 dens2;     // evaporação (1/s), dissipação da poeira (1/s), dissipação dos destroços (1/s), número de baforadas
-	vec4 dens3;     // poeira na base do funil (1/s) · sobre-relaxação do SOR da pressão · zw livres
+	vec4 dens3;     // poeira na base do funil (1/s) · sobre-relaxação do SOR da pressão · núcleo oco do funil (0..1) · erosão da borda
 	vec4 puff[8];   // xyz posição · w = força (poeira de destroço injetada neste passo)
 } P;
 
@@ -64,6 +64,8 @@ layout(set = 0, binding = 0, std140) uniform SimParams {
 #define PUFF_COUNT   P.dens2.w
 #define DUST_BASE    P.dens3.x
 #define SOR_OMEGA    P.dens3.y
+#define COND_HOLLOW  P.dens3.z
+#define COND_RAGGED  P.dens3.w
 
 #define PI 3.14159265358979
 #define TAU 6.28318530717959
@@ -71,7 +73,7 @@ layout(set = 0, binding = 0, std140) uniform SimParams {
 #define GRAVITY 9.81
 
 // coeficientes de extinção (1/m) por unidade de densidade: os mesmos na sombra e no raymarch
-#define K_COND  0.085
+#define K_COND  0.17
 #define K_DUST  0.045
 #define K_SMOKE 0.07
 

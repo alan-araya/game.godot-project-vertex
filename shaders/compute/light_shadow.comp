@@ -1,6 +1,8 @@
 // Sombra do sol dentro do volume: para cada célula (metade da resolução), marcha na
 // direção do sol somando a extinção. r = fração da luz do sol que chega (Beer-Lambert).
 // g = oclusão do céu (quanto de densidade existe logo acima).
+// b = o mesmo que r, só com a poeira e o pó de destroço: o raymarch calcula a sombra do
+//     condensado pela função analítica (igual dentro e fora da caixa) e soma esta.
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
 layout(set = 0, binding = 1) uniform sampler3D dens_tex;
@@ -23,10 +25,13 @@ void main() {
 	float ds = len / float(STEPS);
 	vec3 step_uvw = S.sun_dir.xyz * ds / BOX_SIZE;
 	float tau = 0.0;
+	float tau_dust = 0.0;
 	vec3 p = uvw + step_uvw * 0.5;
 	for (int i = 0; i < STEPS; i++) {
 		if (any(lessThan(p, vec3(0.0))) || any(greaterThan(p, vec3(1.0)))) break;
-		tau += SAMPLE(dens_tex, p).a * ds;
+		vec4 d = SAMPLE(dens_tex, p);
+		tau += d.a * ds;
+		tau_dust += (d.g * K_DUST + d.b * K_SMOKE) * ds;
 		p += step_uvw;
 	}
 
@@ -38,5 +43,5 @@ void main() {
 		sky += SAMPLE(dens_tex, up).a * 9.0;
 	}
 
-	imageStore(dst, c, vec4(exp(-tau), exp(-sky * 0.7), 0.0, 0.0));
+	imageStore(dst, c, vec4(exp(-tau), exp(-sky * 0.7), exp(-tau_dust), 0.0));
 }

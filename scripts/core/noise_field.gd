@@ -5,6 +5,8 @@ extends RefCounted
 ## 1337); a soma por voxel roda num compute shader (noise_gen.comp).
 
 const SIZE := 64
+## Lado da textura de ruído de nuvem (Perlin-Worley e Worley): 96³ RGBA8 = 3,5 MB.
+const CLOUD_SIZE := 96
 
 
 ## Gerador determinístico de 32 bits (mesma sequência do JS).
@@ -89,4 +91,13 @@ static func create(kit: GpuKit) -> RID:
 	var out := kit.texture_3d(size, GpuKit.F_RGBA8, "noise3d")
 	kit.run(kit.make_pass("noise_gen", [GpuKit.ubo(waves), GpuKit.tex(kit.nearest_clamp, raw), GpuKit.img(out)], groups, {"PASS_NORM": 1}, "noiseNorm"))
 	kit.release(raw)
+	return out
+
+
+## Ruído de nuvem (RGBA8, 96³, periódico): r = Perlin-Worley, gba = Worley em três faixas
+## de frequência. Forma e erosão do condensado (inc/cloud_shape.glslinc). Um passe só, na partida.
+static func create_cloud(kit: GpuKit) -> RID:
+	var size := Vector3i(CLOUD_SIZE, CLOUD_SIZE, CLOUD_SIZE)
+	var out := kit.texture_3d(size, GpuKit.F_RGBA8, "cloudNoise")
+	kit.run(kit.make_pass("cloud_noise_gen", [GpuKit.img(out)], GpuKit.groups_3d(size)))
 	return out

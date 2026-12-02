@@ -5,7 +5,11 @@
 //    condensa). Em equilíbrio hidrostático isso é
 //        déficit(r, z) >= rho · g · (z_base - z)
 //    O condensado relaxa para esse equilíbrio (rápido para formar, devagar para
-//    evaporar) e é carregado e rasgado pelo vento.
+//    evaporar) e é carregado e rasgado pelo vento. A forma de equilíbrio (superfície
+//    física e núcleo oco) vem de inc/cloud_shape.glslinc, a mesma função que o raymarch
+//    usa no volume inteiro. O raymarch desenha a forma analítica e usa este campo como
+//    perturbação: a diferença entre o condensado daqui e o equilíbrio liso é o que o
+//    vento do solver fez (turbulência, rastro, obstáculos) e desloca a borda desenhada.
 //
 //  poeira: levantada do chão onde o vento passa do limiar; o fluxo de saltação
 //    cresce com o cubo da velocidade (Bagnold), aqui u²·(u - u_t).
@@ -22,6 +26,20 @@ layout(set = 0, binding = 5, rgba16f) uniform writeonly image3D dst;   // dens[0
 #define USE_NOISE
 #define USE_OBST
 #include "inc/wind_common.glslinc"
+
+#define CS_CENTER  CENTER.xz
+#define CS_TILT    TILT
+#define CS_R0      CORE_R0
+#define CS_WIDEN   WIDEN
+#define CS_BASE    CLOUD_BASE
+#define CS_TIME    TIME
+#define CS_HEAD    (ALOFT * ALOFT * VMAX * VMAX * INTENSITY * INTENSITY / GRAVITY)
+#define CS_SPIN    (1.2497 * VMAX * INTENSITY / CORE_R0)
+#define CS_TORNADO (MODE < 0.5)
+#define CS_HOLLOW  COND_HOLLOW
+#define CS_RAGGED  COND_RAGGED
+#define CS_BEND    0.0
+#include "inc/cloud_shape.glslinc"
 
 void main() {
 	ivec3 c = ivec3(gl_GlobalInvocationID);
@@ -41,13 +59,21 @@ void main() {
 	float speed = length(vl.xyz);
 
 	// ---- condensado ----------------------------------------------------
-	float pdef = vl.w * 1000.0;
-	float need = RHO_AIR * GRAVITY * max(CLOUD_BASE - w.y, 0.0);
-	// a borda do funil não é lisa: umidade irregular desloca a superfície
-	float ragged = (noise_a(w / 37.0 + vec3(TIME * 0.05, -TIME * 0.11, TIME * 0.04)) - 0.5) * 0.5
-		+ (noise_a(w / 11.0 + vec3(-TIME * 0.09, -TIME * 0.21, 0.4)) - 0.5) * 0.3;
-	float excess = pdef / max(need, 1.0) - 1.0 + ragged;
-	float q_eq = sstep(0.0, 0.3, excess);
+	// vl.w = déficit de pressão do modelo (kPa), com os subvórtices e a intensidade
+	float q_eq = 0.0;
+	if (CS_TORNADO) {
+		float head = vl.w * 1000.0 / (RHO_AIR * GRAVITY);
+		vec2 dax = w.xz - cs_axis(w.y);
+		float r = length(dax) + 1.0e-4;
+		float R = CORE_R0 * (1.0 + WIDEN * w.y);
+		float rho = r / R;
+		float df = cs_funnel(w.y, rho, R, head);
+		// a umidade é irregular: um ruído lento desloca a superfície de equilíbrio (em metros)
+		// e o vento carrega e rasga essas irregularidades
+		float ragged = (noise_a(w / 37.0 + vec3(TIME * 0.05, -TIME * 0.11, TIME * 0.04)) - 0.5) * 0.8
+			+ (noise_a(w / 11.0 + vec3(-TIME * 0.09, -TIME * 0.21, 0.4)) - 0.5) * 0.5;
+		q_eq = cs_equilibrium(df + ragged * cs_edge() * COND_RAGGED) * cs_hollow(r, w.y, R);
+	}
 	float cond_rate = q_eq > d.r ? COND_RATE : COND_FADE;
 	d.r += (q_eq - d.r) * (1.0 - exp(-cond_rate * DT));
 
@@ -77,6 +103,15 @@ void main() {
 		}
 	}
 	d.g *= exp(-DUST_FADE * DT);
+	// o núcleo oco também não segura poeira: a terra é centrifugada para a parede e para a
+	// nuvem de detritos em volta (taxa: estimativa visual, é o que deixa ver o tubo por dentro)
+	if (CS_TORNADO && COND_HOLLOW > 0.0) {
+		vec2 dax = w.xz - cs_axis(w.y);
+		float R = CORE_R0 * (1.0 + WIDEN * w.y);
+		float clear = 1.0 - cs_hollow(length(dax), w.y, R);
+		d.g *= exp(-4.0 * clear * DT);
+		d.b *= exp(-4.0 * clear * DT);
+	}
 	d.g = min(d.g, 4.0);
 
 	// ---- pó de destroço ----------------------------------------------------

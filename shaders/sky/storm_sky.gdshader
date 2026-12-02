@@ -1,16 +1,21 @@
-// Céu de tempestade: zênite escuro cor de ardósia esverdeada, uma faixa clara junto ao
-// horizonte (quente do lado do sol, fria do lado oposto) e o sol baixo como um clarão
-// difuso, sem disco. É o céu "aberto atrás da tempestade" que recorta o funil.
+// Céu de tempestade: o que existe ALÉM da camada de nuvem do raymarch.
 //
-// A camada de nuvem de verdade é desenhada pelo raymarch (volume_march.comp) por cima
-// disto; aqui fica o que aparece além da borda dela e a luz ambiente da cena. Não usa
-// TIME: o mapa de radiância é calculado uma vez só.
+// Do lado do sol é o céu aberto atrás da tempestade (a fenda clara vista de baixo): creme
+// no horizonte, azul-acinzentado claro para cima, com o sol baixo como um clarão difuso,
+// sem disco. Do lado oposto é nuvem distante cor de ardósia. A camada de nuvem de
+// verdade, a névoa e a faixa clara do horizonte são desenhadas pelo raymarch
+// (volume_march.comp e atmosphere() em inc/volume_common.glslinc) por cima disto: perto do
+// horizonte a névoa cobre este céu inteiro, com as mesmas cores `horizon_warm` e
+// `horizon_cool` (WindVolumeEffect.horizon_color e fog_color), então a junção
+// céu/chão/nuvem não depende daqui. Não usa TIME: o mapa de radiância é calculado uma vez só.
 shader_type sky;
 
 uniform vec3 zenith_color : source_color = vec3(0.18, 0.205, 0.21);
 uniform vec3 mid_color : source_color = vec3(0.3, 0.33, 0.33);
 uniform vec3 horizon_warm : source_color = vec3(0.98, 0.86, 0.68);
-uniform vec3 horizon_cool : source_color = vec3(0.44, 0.49, 0.52);
+uniform vec3 horizon_cool : source_color = vec3(0.4, 0.43, 0.44);
+// céu aberto do lado do sol, acima da faixa do horizonte (azul leitoso de fim de tarde)
+uniform vec3 open_color : source_color = vec3(0.56, 0.63, 0.68);
 uniform vec3 ground_color : source_color = vec3(0.1, 0.11, 0.095);
 uniform vec3 sun_color : source_color = vec3(1.0, 0.86, 0.68);
 uniform vec3 sun_dir = vec3(-0.56, 0.33, 0.76);
@@ -32,18 +37,27 @@ void sky() {
 	float az = atan(d.z, d.x);
 	float toward = dot(normalize(d.xz + vec2(1.0e-5)), normalize(sun.xz)) * 0.5 + 0.5;
 
-	// três camadas em altura: zênite, bojo médio da nuvem distante, faixa do horizonte
+	// lado da tempestade: zênite, bojo médio da nuvem distante, faixa do horizonte
 	float wide = exp(-h / 0.28);
-	float band = exp(-h / 0.045);
-	vec3 col = mix(zenith_color, mid_color, wide);
-	vec3 horizon = mix(horizon_cool, horizon_warm, toward * toward);
-	col = mix(col, horizon, band * (0.4 + 0.6 * toward));
-
+	float band = exp(-h / 0.06);
+	vec3 storm = mix(zenith_color, mid_color, wide);
 	// estrias de nuvem distante: achatadas, mais densas longe do sol
 	float streak = waves(az, h * 2.5, 1.3);
 	float shelf = waves(az * 0.34, h * 0.4, 4.1);
-	col *= 1.0 - 0.3 * smoothstep(0.5, 0.85, streak) * wide * (1.0 - 0.7 * band);
-	col *= 0.88 + 0.24 * shelf;
+	storm *= 1.0 - 0.3 * smoothstep(0.5, 0.85, streak) * wide * (1.0 - 0.7 * band);
+	storm *= 0.88 + 0.24 * shelf;
+
+	// lado do sol: céu aberto, mais claro e mais quente perto do horizonte
+	vec3 open = mix(open_color, horizon_warm, exp(-h / 0.22));
+	// cirros e restos de bigorna: faixas claras e largas, de baixo contraste
+	open *= 0.92 + 0.14 * waves(az * 0.5, h * 1.4, 2.2);
+
+	// a abertura ocupa o setor do sol e fecha para cima (por cima fica a bigorna)
+	float sector = smoothstep(0.45, 0.85, toward) * (1.0 - smoothstep(0.55, 0.95, h));
+	vec3 col = mix(storm, open, sector);
+	// a mesma faixa do horizonte que a névoa do raymarch usa
+	vec3 horizon = mix(horizon_cool, horizon_warm, toward * toward);
+	col = mix(col, horizon, band);
 
 	// sol baixo e difuso
 	float mu = max(dot(d, sun), 0.0);

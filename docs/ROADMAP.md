@@ -213,6 +213,42 @@ Ficou de fora, ou não ficou bom:
 - A árvore solta continua uma caixa (não deita os galhos); o carro não perde vidro nem roda; os
   enfeites são cortados em fatias retas; o som continua sem ter sido ouvido por ninguém.
 
+### Reforma das nuvens e do funil · feita em 02/12/2026
+
+O dono testou o MVP e pediu nuvens "reais". Guia de arte: `docs/pesquisa/07-referencias-visuais.md`
+(a lista de verificação de 25 itens foi o critério). Imagens: `docs/media/nuvens-*.png`
+(`nuvens-antes-ef5-longe.png` é a mesma vista antes da reforma).
+
+Feito:
+
+- **Uma função de densidade** para o volume inteiro (`inc/cloud_shape.glslinc`), sem emenda no topo
+  da caixa; o condensado do solver virou perturbação da borda.
+- **Estrutura de tempestade**: base com relevo, nuvem-parede com lóbulos e cauda, colarinho em curva,
+  borda da tempestade com fenda clara do lado do sol, cortina de chuva distante, fragmentos soltos sob a
+  parede. Ruído de nuvem próprio (Perlin-Worley 96³ gerado na partida).
+- **Funil**: erosão da borda levada pelo giro do próprio modelo (sem faixas periódicas), núcleo oco
+  (a muleta `inside_clear` ficou desligada), eixo curvo acima de 100 m, subvórtices no desenho.
+- **Luz**: sombra própria até o sol, espalhamento múltiplo aproximado, fase dupla, ambiente vindo do
+  horizonte; o funil é claro de frente e silhueta em contraluz (razões medidas em `docs/FISICA.md` 3.1).
+- **Horizonte**: névoa única para cena, céu e nuvem (some a faixa preta; o chão vai além do plano
+  distante e some na névoa); a faixa creme do lado do sol é o elemento mais claro.
+- **Furacão**: teto baixo e cinza, scud correndo com o vento, névoa em bandas, sem sol direto.
+
+Ficou devendo (em ordem do que mais se nota):
+
+- **EF0–EF1 não é uma corda fina e torta**: a física dá um cone curto pendurado na nuvem (o funil não
+  chega ao chão) e foi isso que ficou. Uma corda exigiria um vórtice mais estreito ou base mais baixa.
+- **A nuvem de detritos ainda é um disco baixo e liso** (fonte do solver): tem a cor do solo e está
+  granulada, mas falta a forma de tigela que sobe pelo funil e mais translucidez.
+- **A base da nuvem tem células de tamanho parecido** (Worley de um período só): de perto lê-se o
+  padrão. Faltam duas escalas descorrelacionadas e estrias laminares.
+- **De dentro do funil** vê-se o tubo e os anéis, mas com pouco contraste; falta a luz de relâmpago
+  por dentro e os pequenos vórtices na borda de baixo (relato de Keller).
+- **Sem medição de fantasma do filtro temporal** com câmera em movimento rápido (só inspeção em
+  `--cam=cinema`); a perturbação do solver na borda é sutil.
+- A sombra da camada de nuvem não chega à cena; vista de cima (acima de 400 m) a tempestade é uma laje
+  de topo bojudo, sem torre nem bigorna.
+
 ## Depois do MVP
 
 O que vem a seguir, por ordem do que mais se nota:
@@ -261,7 +297,9 @@ O que vem a seguir, por ordem do que mais se nota:
   além do chão.
 - Som: passada de ouvido na mixagem (ninguém ouviu ainda), sirene, reverberação e abafamento dentro de
   casa, mais variações de madeira e de metal (SoundCraft para cortar e medir).
-- Sombra do funil acima da caixa da simulação (a de dentro da caixa já chega ao chão desde a fase 2).
+- Sombra do funil acima da caixa da simulação e sombra da camada de nuvem na cena (o raymarch já as
+  calcula para o próprio volume desde a reforma das nuvens; a cena ainda lê só a `shadow_tex`).
+- Nuvens: o que ficou devendo na reforma de dez/2026 (lista na seção da reforma, acima).
 - Painel de ajustes: salvar e carregar conjuntos de valores.
 - Cabos com tração (o fio puxa o poste vizinho) e raio que cai no ponto mais alto.
 

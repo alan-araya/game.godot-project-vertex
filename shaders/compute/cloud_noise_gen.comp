@@ -1,0 +1,89 @@
+// Textura 3D de ruído de nuvem, periódica (repete sem emenda), gerada uma vez na partida.
+// É o par "forma + erosão" das nuvens volumétricas (Schneider 2015, Nubis): o ruído de
+// ondas de noise_gen.comp é liso demais para dar bojo de couve-flor e borda esfarrapada.
+//   r = Perlin-Worley (Perlin dilatado por Worley invertido): os bojos grandes
+//   g = Worley invertido, fbm de 4, 8 e 16 células por período
+//   b = Worley invertido, fbm de 8, 16 e 24 células
+//   a = Worley invertido de 16 e 28 células (o fiapo)
+// "Invertido": 1 no centro da célula, 0 na borda. Tudo em 0..1, sem normalização na CPU.
+// Parâmetro de arte, sem física: só dá a forma do que a condição de condensação já decidiu.
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(set = 0, binding = 0, rgba8) uniform writeonly image3D dst;
+
+uint hash_u(uvec3 v, uint seed) {
+	uint h = v.x * 0x9E3779B1u ^ v.y * 0x85EBCA77u ^ v.z * 0xC2B2AE3Du ^ seed * 0x27D4EB2Fu;
+	h ^= h >> 15;
+	h *= 0x2C1B3C6Du;
+	h ^= h >> 12;
+	h *= 0x297A2D39u;
+	h ^= h >> 15;
+	return h;
+}
+
+vec3 hash3(ivec3 cell, int period, uint seed) {
+	uvec3 c = uvec3(((cell % period) + period) % period);
+	uint h = hash_u(c, seed);
+	return vec3(float(h & 1023u), float((h >> 10) & 1023u), float((h >> 20) & 1023u)) / 1023.0;
+}
+
+// Worley periódico invertido: 1 em cima de um ponto, 0 a uma célula de distância.
+float worley(vec3 p, int cells, uint seed) {
+	vec3 q = p * float(cells);
+	ivec3 ic = ivec3(floor(q));
+	vec3 f = q - vec3(ic);
+	float best = 1.0e9;
+	for (int z = -1; z <= 1; z++) {
+		for (int y = -1; y <= 1; y++) {
+			for (int x = -1; x <= 1; x++) {
+				ivec3 o = ivec3(x, y, z);
+				vec3 d = vec3(o) + hash3(ic + o, cells, seed) - f;
+				best = min(best, dot(d, d));
+			}
+		}
+	}
+	return 1.0 - clamp(sqrt(best), 0.0, 1.0);
+}
+
+// Ruído de gradiente periódico (Perlin), em -1..1.
+float perlin(vec3 p, int cells, uint seed) {
+	vec3 q = p * float(cells);
+	ivec3 ic = ivec3(floor(q));
+	vec3 f = q - vec3(ic);
+	vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+	float v[8];
+	for (int i = 0; i < 8; i++) {
+		ivec3 o = ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+		vec3 g = normalize(hash3(ic + o, cells, seed) * 2.0 - 1.0 + vec3(1.0e-4));
+		v[i] = dot(g, f - vec3(o));
+	}
+	float x00 = mix(v[0], v[1], u.x);
+	float x10 = mix(v[2], v[3], u.x);
+	float x01 = mix(v[4], v[5], u.x);
+	float x11 = mix(v[6], v[7], u.x);
+	return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z) * 1.6;
+}
+
+void main() {
+	ivec3 c = ivec3(gl_GlobalInvocationID);
+	ivec3 N = imageSize(dst);
+	if (any(greaterThanEqual(c, N))) return;
+	vec3 p = (vec3(c) + 0.5) / vec3(N);
+
+	float w4 = worley(p, 4, 11u);
+	float w8 = worley(p, 8, 23u);
+	float w16 = worley(p, 16, 37u);
+	float w24 = worley(p, 24, 41u);
+	float w28 = worley(p, 28, 53u);
+
+	float pf = perlin(p, 4, 3u) * 0.55 + perlin(p, 8, 5u) * 0.28 + perlin(p, 16, 7u) * 0.17;
+	pf = clamp(pf * 0.5 + 0.5, 0.0, 1.0);
+	float wf = w4 * 0.625 + w8 * 0.25 + w16 * 0.125;
+	// Perlin dilatado pelo Worley: mantém a ligação do Perlin e ganha o bojo do Worley
+	float pw = wf + pf * (1.0 - wf);
+
+	float g = wf;
+	float b = w8 * 0.55 + w16 * 0.3 + w24 * 0.15;
+	float a = w16 * 0.6 + w28 * 0.4;
+	imageStore(dst, c, vec4(pw, g, b, a));
+}

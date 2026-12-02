@@ -1,81 +1,297 @@
-// Raymarch do tornado em compute, numa textura HDR de resolução reduzida.
-//   rgb = luz recolhida ao longo do raio · a = quanto do fundo sobra
+// Raymarch do volume em compute, numa textura HDR de resolução reduzida.
+//   rgb = luz recolhida ao longo do raio (já vista através da névoa) · a = quanto do fundo sobra
 //
-// Três trechos por raio, do mais perto para o mais longe:
-//   caixa   a caixa da simulação: densidades advectadas pelo solver + sombra do sol
-//   funil   acima da caixa, até a base da nuvem: o funil de condensação analítico
-//           (mesma condição física do solver: déficit de pressão >= rho·g·(base - z))
-//   nuvem   a camada de nuvem da tempestade, com a nuvem-parede em volta do funil
-// O raio para na profundidade da cena. Passo inicial aleatório por pixel, que o
-// filtro temporal média.
+// UMA função de densidade para o volume inteiro (inc/cloud_shape.glslinc): funil,
+// nuvem-parede, base da nuvem e scud saem da mesma superfície, com o mesmo ruído e a mesma
+// luz acima e abaixo do topo da caixa da simulação. A forma analítica é a base em todo
+// lugar. Dentro da caixa o condensado do solver entra como PERTURBAÇÃO: a diferença entre
+// ele e o equilíbrio liso para o qual ele relaxa (cs_equilibrium) é o que o vento do
+// solver fez (turbulência, rastro do funil que anda, casas no caminho) e desloca a borda
+// desenhada em até uma escala de borda. O peso da perturbação cai a zero numa faixa de
+// 30 m sob o topo da caixa e de 14 m junto às faces laterais: não há degrau em y = 128 m.
+// A poeira e o pó de destroço só existem no solver e se somam.
+//
+// O raio só anda onde pode haver alguma coisa (salto de vazio): a caixa, um cilindro em
+// volta do funil, outro em volta da nuvem-parede e a laje da camada de nuvem. O passo
+// cresce com a distância (detalhe angular constante). Para na profundidade da cena.
+// Passo inicial aleatório por pixel, que o filtro temporal média.
+//
+// Luz (docs/pesquisa/07 §7.4): o condensado não tem cor própria. Sol com sombra própria
+// (4 amostras até o sol na função analítica, igual dos dois lados de y = 128 m, mais a
+// sombra da camada de nuvem e a da poeira do solver), oitavas de espalhamento múltiplo
+// (Wrenninge), fase de Henyey-Greenstein dupla, borda "powder", e luz ambiente que vem do
+// horizonte (creme do lado do céu aberto, cinza do outro) com oclusão pela profundidade
+// dentro da nuvem.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 1) uniform sampler3D dens_tex;
 layout(set = 0, binding = 2) uniform sampler3D shadow_tex;
-layout(set = 0, binding = 3) uniform sampler3D noise_tex;
+layout(set = 0, binding = 3) uniform sampler3D cloud_tex;
 layout(set = 0, binding = 4) uniform sampler2D depth_tex;
 layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D dst;
 
 #include "inc/volume_common.glslinc"
 
-const vec3 ALBEDO_COND = vec3(0.62, 0.64, 0.67);
-const vec3 ALBEDO_DUST = vec3(0.34, 0.26, 0.18);
+// constantes do quadro, calculadas uma vez em main()
+float g_head = 0.0;       // cabeça de pressão do vórtice por unidade de déficit (m)
+float g_spin = 0.0;       // velocidade angular do núcleo (rad/s)
+vec2 g_sunh = vec2(1.0, 0.0);
+float g_deck_low = 0.0;   // abaixo desta altura não há camada de nuvem nem nuvem-parede
+float g_edge = 6.0;       // escala da borda do funil (m)
+vec2 g_sub[6];            // subvórtices: deslocamento do centro em raios do núcleo
+int g_sub_count = 0;
+
+#define CS_CENTER  V.center.xz
+#define CS_TILT    V.vortex.zw
+#define CS_R0      V.center.w
+#define CS_WIDEN   V.vortex.y
+#define CS_BASE    CLOUD_BASE
+#define CS_TIME    VTIME
+#define CS_HEAD    g_head
+#define CS_SPIN    g_spin
+#define CS_TORNADO (!HURRICANE)
+#define CS_HOLLOW  V.shape.z
+#define CS_RAGGED  V.shape.w
+#define CS_BEND    V.shape2.x
+#define CS_FLOW
+#define CS_DECK
+#define CS_DROP    V.shape.x
+#define CS_RW      V.shape.y
+#define CS_SLOT    V.shape2.y
+#define CS_SUNH    g_sunh
+#define CS_WIND    V.wind.xz
+#define CS_SOFT    V.shape2.z
+#include "inc/cloud_shape.glslinc"
+
+// albedo de espalhamento: gota de nuvem quase não absorve; a poeira tem a cor do solo
+const vec3 ALBEDO_COND = vec3(0.86, 0.87, 0.88);
+const vec3 ALBEDO_DUST = vec3(0.21, 0.155, 0.095);
 const vec3 ALBEDO_SMOKE = vec3(0.3, 0.28, 0.26);
 
-float noise_a(vec3 p) {
-	return textureLod(noise_tex, p, 0.0).a;
+// erosão máxima (m) da face de baixo da nuvem-parede e da base
+#define WALL_ERODE 40.0
+// meia largura (m) da passagem ar -> nuvem na base e na nuvem-parede
+#define DECK_SOFT 9.0
+
+// Henyey-Greenstein normalizada para média 1 na esfera.
+float hg(float c, float g) {
+	float g2 = g * g;
+	return (1.0 - g2) / pow(1.0 + g2 - 2.0 * g * c, 1.5);
 }
 
-float vatistas_deficit(float rho) {
-	return PI * 0.5 - atan(rho * rho);
+// Fase dupla: 70% para a frente, 30% para trás; `k` encolhe a excentricidade nas oitavas
+// de espalhamento múltiplo.
+float phase2(float c, float k) {
+	return mix(hg(c, 0.4 * k), hg(c, -0.3 * k), 0.3);
 }
 
-// Condensado de equilíbrio do funil acima da caixa (0..1), a normal aproximada e
-// quanto o ponto está para dentro da superfície (0 na borda, 1 no eixo).
-float funnel_density(vec3 p, out vec3 normal, out float inside) {
-	normal = vec3(0.0, 1.0, 0.0);
-	inside = 0.0;
-	if (V.post.w > 0.5) return 0.0;
-	vec2 c = V.center.xz + V.vortex.zw * p.y;
-	vec2 d = p.xz - c;
-	float r = length(d) + 1.0e-4;
-	float R = V.center.w * (1.0 + V.vortex.y * p.y);
+// Scud do furacão: fragmentos baixos e soltos que correm com o vento acima da camada
+// limite (1,4 vez o vento a 10 m: estimativa). Distância (m) para dentro do fragmento.
+float scud_hurricane(vec3 p) {
+	vec2 q = p.xz - V.wind.xz * (VTIME * 1.4);
+	vec4 n = textureLod(cloud_tex, vec3(q.x, p.y * 0.7 + VTIME * 2.0, q.y) / 540.0, 0.0);
+	vec4 m = textureLod(cloud_tex, vec3(q.x, p.y + VTIME * 5.0, q.y) / 131.0 + 0.31, 0.0);
+	float mid = CLOUD_BASE - 78.0 + (n.b - 0.5) * 60.0;
+	float blob = (n.r * 0.55 + n.g * 0.45 - 0.69) * 230.0;
+	float d = min(blob, 34.0 - abs(p.y - mid));
+	return d + (m.g - 0.5) * 22.0 + (m.a - 0.5) * 8.0;
+}
+
+// Fora deste raio (m) o funil não chega na altura y: o déficit de Vatistas é sempre
+// menor que 1 / rho², então rho_funil² < cabeça / (base - y). Barato (sem atan).
+float funnel_reach(float y, float R) {
+	return R * sqrt(g_head / max(CLOUD_BASE - y - CS_DISH_LIFT, 1.0));
+}
+
+// Condensado (0..1) sem nenhuma textura: a forma grande, para a sombra e a oclusão.
+// `bias` (m) desloca a superfície: quem chama passa a erosão do ponto de partida, para a
+// sombra acompanhar o relevo erodido em vez de deixar preto o fundo de cada reentrância.
+float cloud_coarse(vec3 p, float bias) {
+	if (p.y > RENDER_TOP) return 0.0;
+	if (HURRICANE) {
+		return sstep(-7.0, 9.0, p.y - (CLOUD_BASE - 5.7) - 5.0 - bias);
+	}
+	vec2 dax = p.xz - cs_axis(p.y);
+	float r = length(dax) + 1.0e-4;
+	float R = CS_R0 * (1.0 + CS_WIDEN * p.y);
+	float db = -1.0e3;
+	if (p.y > CLOUD_BASE + 60.0) {
+		// bem acima da base: só importa se o céu está aberto ali
+		db = p.y - CLOUD_BASE - 21.0;
+	} else if (p.y > g_deck_low) {
+		db = cs_deck(p, cs_wall(dax, r), vec4(0.5));
+	}
+	float df = -1.0e3;
+	float hollow = 1.0;
+	if (r < funnel_reach(p.y, R) + 20.0) {
+		float rho = r / R;
+		df = cs_funnel(p.y, rho, R, cs_head(rho));
+		if (rho < 0.85) {
+			// o núcleo oco deixa parte do sol atravessar e acender a face de dentro do tubo
+			// (só metade: visto de fora, em contraluz, o funil tem de continuar silhueta)
+			hollow = max(cs_hollow(r, p.y, R), 0.5);
+		}
+	}
+	float d = cs_smax(df, db, CS_COLLAR);
+	if (p.y > g_deck_low) {
+		// nada de nuvem além da borda da tempestade (nem o "prato" do funil) nem acima do topo
+		d = min(min(d, -cs_slot(dax, 17.0)), RENDER_TOP - 30.0 - p.y);
+	}
+	return sstep(-7.0, 9.0, d - 5.0 - bias) * hollow;
+}
+
+// Cabeça de pressão (m) dos subvórtices de sucção (o mesmo termo de TornadoModel.pressure_deficit).
+float sub_head(vec2 dax, float R) {
+	float head = 0.0;
+	for (int k = 0; k < g_sub_count; k++) {
+		float srho = length(dax - g_sub[k] * R) / (R * 0.22);
+		head += PI * 0.5 - atan(srho * srho);
+	}
+	return head * g_head * V.sub.w * V.sub.w;
+}
+
+// Condensado (0..1) com a erosão. Saídas: `d_e` distância erodida para dentro (m), `soft`
+// meia largura da borda (m), `wsurf` 0 = funil, 1 = base/nuvem-parede, `radial` direção
+// para fora do eixo, `hollow` fração que sobra no núcleo oco, `erosion` quanto o ruído
+// tirou da forma lisa (m). `solver` = condensado do solver no ponto e `wbox` o peso dele
+// (0 fora da caixa).
+float cloud_fine(vec3 p, float solver, float wbox, out float d_e, out float soft, out float wsurf, out vec2 radial, out float hollow, out float erosion) {
+	radial = vec2(0.0);
+	wsurf = 1.0;
+	hollow = 1.0;
+	erosion = 0.0;
+	soft = DECK_SOFT * CS_SOFT;
+	if (HURRICANE) {
+		float d = cs_deck(p, 0.0, vec4(0.5));
+		if (d > -70.0 && d < 60.0) {
+			d = cs_deck(p, 0.0, cs_deck_noise(p));
+		}
+		if (p.y < CLOUD_BASE - 20.0 && p.y > CLOUD_BASE - 150.0) {
+			d = cs_smax(d, scud_hurricane(p), 14.0);
+		}
+		d_e = d;
+		return sstep(-soft, soft, d_e);
+	}
+
+	vec2 dax = p.xz - cs_axis(p.y);
+	float r = length(dax) + 1.0e-4;
+	radial = dax / r;
+	float R = CS_R0 * (1.0 + CS_WIDEN * p.y);
+	bool deck = p.y > g_deck_low;
+	float reach_f = 1.9 * g_edge * CS_RAGGED + 4.0 * g_edge * step(0.001, wbox) + 12.0;
+	if (!deck && r > funnel_reach(p.y, R) + reach_f) {
+		// longe do funil e abaixo da nuvem: ar limpo
+		d_e = -1.0e3;
+		wsurf = 0.0;
+		return 0.0;
+	}
 	float rho = r / R;
-	float vmax = V.vortex.x * VINTENSITY;
-	// 0,7813 = ALOFT²: quem define a pressão é o vento acima da camada limite
-	float pdef = RHO_AIR * 0.7813 * vmax * vmax * vatistas_deficit(rho);
-	float need = RHO_AIR * GRAVITY * max(CLOUD_BASE - p.y, 0.0);
-	// o ruído gira com o funil e sobe com a corrente: a superfície parece torcer
-	float ang = -VTIME * vmax / max(R, 1.0) * 0.35;
-	float ca = cos(ang);
-	float sa = sin(ang);
-	vec3 q = vec3(d.x * ca - d.y * sa, p.y - VTIME * 14.0, d.x * sa + d.y * ca);
-	float n1 = noise_a(q / 61.0) - 0.5;
-	float n2 = noise_a(q / 19.0 + 0.37) - 0.5;
-	float ragged = n1 * 0.7 + n2 * 0.4;
-	float excess = pdef / max(need, 1.0) - 1.0 + ragged;
-	// a normal segue o raio e é amassada pelo ruído (as dobras da superfície)
-	normal = normalize(vec3(d.x / r, 0.2, d.y / r) + vec3(n2, n1, -n2) * 1.2);
-	inside = clamp(excess * 0.8, 0.0, 1.0);
-	return sstep(0.0, 0.18, excess);
+	float head = cs_head(rho);
+	if (g_sub_count > 0 && rho < 2.5) {
+		head += sub_head(dax, R);
+	}
+	float df = cs_funnel(p.y, rho, R, head);
+	hollow = rho < 0.85 ? cs_hollow(r, p.y, R) : 1.0;
+	if (wbox > 0.0) {
+		// o que o solver fez de diferente do equilíbrio liso desloca a borda
+		df += wbox * g_edge * (solver - cs_equilibrium(df) * hollow);
+	}
+	float db = -1.0e3;
+	float d = df;
+	float d_smooth = df;
+	wsurf = 0.0;
+	if (deck) {
+		// nada de nuvem além da borda da tempestade (nem o "prato" do funil)
+		vec4 n = vec4(0.5);
+		float edge0 = -cs_slot_noisy(dax, n);
+		float wall = cs_wall(dax, r);
+		db = cs_deck(p, wall, n);
+		d_smooth = min(cs_smax(df, db, CS_COLLAR), edge0);
+		if ((db > -95.0 && db < 70.0) || (edge0 > -200.0 && edge0 < 200.0) || p.y > RENDER_TOP - 90.0) {
+			n = cs_deck_noise(p);
+			db = cs_deck(p, wall, n);
+			edge0 = -cs_slot_noisy(dax, n);
+		}
+		// a face de cima (só se vê voando acima da tempestade): bojos, não uma laje cortada
+		float top = RENDER_TOP - 30.0 - p.y + (n.r - 0.6) * 45.0;
+		d_smooth = min(d_smooth, RENDER_TOP - 30.0 - p.y);
+		d = min(min(cs_smax(df, db, CS_COLLAR), edge0), top);
+		wsurf = max(sstep(-25.0, 25.0, db - df), 1.0 - sstep(0.0, 40.0, edge0));
+	}
+	float reach = mix(1.9 * g_edge, WALL_ERODE, wsurf) * CS_RAGGED + soft;
+	if (d < -reach) {
+		d_e = d;
+		return 0.0;
+	}
+	float e = 0.0;
+	if (d < reach * 1.3) {
+		float edge = cs_edge_at(p.y, R);
+		soft = mix(0.22 * edge + 1.2, DECK_SOFT, wsurf) * CS_SOFT;
+		// na nuvem-parede e na base o ruído é 2 vezes maior que no funil (fiapos de 15 a 60 m).
+		// O Worley vale 1 no centro da célula: é ali que a nuvem estufa (bojo para fora) e na
+		// borda da célula que ela afunda (vinco), como numa couve-flor; o contrário dá veias.
+		vec4 n = cs_flow_noise(dax, p.y, rho, cs_flow_scale() * mix(1.0, 2.0, wsurf));
+		float ew = CS_RAGGED * ((0.5 - n.g) * 40.0 + (0.5 - n.b) * 18.0 + (0.5 - n.a) * 7.0 + 8.0);
+		e = mix(cs_funnel_erosion(n, edge), ew, wsurf);
+	}
+	d_e = d - e;
+	// tudo o que o ruído tirou da forma lisa (relevo da base + erosão da borda)
+	erosion = d_smooth - d_e;
+	float dens = sstep(-soft, soft, d_e);
+	// véu de vapor em volta dos funis grandes: a cunha tem contorno mole (arte; guia §2.2)
+	float veil = sstep(24.0, 40.0, CS_R0) * (1.0 - wsurf);
+	if (veil > 0.0) {
+		float v = sstep(-1.6 * g_edge, 0.0, d_e);
+		dens = max(dens, 0.07 * veil * v * v);
+	}
+	return dens * hollow;
 }
 
-// Camada de nuvem: base irregular, mais baixa em volta do funil (nuvem-parede).
-float deck_density(vec3 p) {
-	vec2 c = V.center.xz + V.vortex.zw * p.y;
-	float r = length(p.xz - c);
-	float wall = (V.post.w > 0.5) ? 0.0 : 70.0 * exp(-r * r / (160.0 * 160.0)) * VINTENSITY;
-	vec3 q = p + vec3(VTIME * 6.0, 0.0, VTIME * 3.0);
-	float bumps = (noise_a(q / 310.0) - 0.5) * 90.0 + (noise_a(q / 97.0 + 0.2) - 0.5) * 40.0;
-	float base = CLOUD_BASE - wall + bumps;
-	return sstep(base - 12.0, base + 45.0, p.y) * DECK_DENSITY;
+// Profundidade óptica do condensado até o sol: x = total (até ~230 m), y = só de perto
+// (~45 m: quanto o ponto está tapado do lado do céu aberto).
+vec2 sun_depth(vec3 p, vec3 sun, float erosion) {
+	const float AT[4] = float[](4.5, 15.0, 44.0, 130.0);
+	const float LEN[4] = float[](8.0, 15.0, 44.0, 163.0);
+	// a erosão do ponto vale para os vizinhos de perto e some com a distância
+	const float KEEP[4] = float[](1.0, 0.8, 0.4, 0.0);
+	float near = 0.0;
+	float total = 0.0;
+	for (int i = 0; i < 4; i++) {
+		float q = cloud_coarse(p + sun * AT[i], erosion * KEEP[i]) * LEN[i];
+		total += q;
+		if (i < 3) near += q * (i == 2 ? 0.5 : 1.0);
+	}
+	return vec2(total, near) * (K_COND * DENS_GAIN);
 }
 
-vec2 slab(float y0, float y1, float eye_y, float rd_y) {
-	float inv = 1.0 / (abs(rd_y) < 1.0e-5 ? 1.0e-5 : rd_y);
-	float a = (y0 - eye_y) * inv;
-	float b = (y1 - eye_y) * inv;
-	return vec2(min(a, b), max(a, b));
+// Fração do sol que passa pela camada de nuvem até o ponto: o sol é baixo e entra por
+// baixo da base, pelo lado do céu aberto. Olha onde o raio do sol cruza a altura da base.
+float deck_sun(vec3 p, vec3 sun) {
+	if (HURRICANE) return 0.0;
+	float h = CLOUD_BASE + 25.0 - p.y;
+	if (h <= 0.0) return 1.0;
+	vec2 q = p.xz + sun.xz * (h / max(sun.y, 0.05)) - V.center.xz;
+	return cs_open(q, 0.0);
+}
+
+// Trecho do raio dentro de um cilindro vertical (centro c, raio rad) entre y0 e y1.
+vec2 cyl_span(vec3 eye, vec3 rd, vec2 c, float rad, float y0, float y1) {
+	float inv = 1.0 / (abs(rd.y) < 1.0e-5 ? 1.0e-5 : rd.y);
+	float a = (y0 - eye.y) * inv;
+	float b = (y1 - eye.y) * inv;
+	float near = max(min(a, b), 0.0);
+	float far = max(a, b);
+	vec2 o = eye.xz - c;
+	float qa = dot(rd.xz, rd.xz);
+	float qb = dot(o, rd.xz);
+	float qc = dot(o, o) - rad * rad;
+	if (qa < 1.0e-8) {
+		return qc < 0.0 ? vec2(near, far) : vec2(1.0, -1.0);
+	}
+	float disc = qb * qb - qa * qc;
+	if (disc <= 0.0) return vec2(1.0, -1.0);
+	float sq = sqrt(disc);
+	return vec2(max(near, (-qb - sq) / qa), min(far, (-qb + sq) / qa));
 }
 
 void main() {
@@ -95,155 +311,205 @@ void main() {
 	float view_z = cam_near * cam_far / (cam_near + depth * (cam_far - cam_near));
 	float t_scene = depth <= 0.0 ? 1.0e9 : view_z / max(dot(rd, fwd), 0.001);
 
+	float vmax = V.vortex.x * VINTENSITY;
+	// 0,7813 = ALOFT²: quem define a pressão é o vento acima da camada limite
+	g_head = HURRICANE ? 0.0 : 0.7813 * vmax * vmax / GRAVITY;
+	g_spin = HURRICANE ? 0.0 : 1.2497 * vmax / max(V.center.w, 1.0);
+	g_edge = cs_edge();
 	vec3 sun = V.sun_dir.xyz;
+	g_sunh = sun.xz / max(length(sun.xz), 1.0e-5);
+	g_sub_count = HURRICANE ? 0 : min(int(V.sub.x + 0.5), 6);
+	for (int k = 0; k < g_sub_count; k++) {
+		float a = V.sub.y + TAU * float(k) / float(g_sub_count);
+		g_sub[k] = vec2(cos(a), sin(a)) * V.sub.z;
+	}
+
 	vec3 sun_light = V.sun_color.rgb * V.sun_dir.w;
-	vec3 sky_light = V.sky_color.rgb * V.sun_color.w;
-	// espalhamento para a frente (Henyey-Greenstein, g = 0.45), normalizado para média 1
-	const float g = 0.45;
-	float phase = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * dot(rd, sun), 1.5);
-	float flash = V.post.z;
+	float amb_gain = V.shape2.w;
+	vec3 amb_cool = V.fog.rgb * amb_gain;
+	vec3 amb_warm = V.horizon.rgb * (amb_gain * 0.5);
+	float cos_sun = dot(rd, sun);
+	float ph0 = phase2(cos_sun, 1.0);
+	float ph1 = phase2(cos_sun, 0.5);
+	float ph2 = phase2(cos_sun, 0.25);
+	float ph_dust = hg(cos_sun, 0.3);
+	Atmo atmo = atmo_setup(rd);
 
 	float ign = fract(dot(vec2(px), vec2(0.06711056, 0.00583715)) * 52.9829189 + V.cam_y.w * 0.61803);
 
-	vec3 color = vec3(0.0);
-	float trans = 1.0;
-
-	// ---- intervalos ----------------------------------------------------------
+	// ---- onde pode haver alguma coisa ----------------------------------------
 	vec3 lo = V.box_min.xyz;
 	vec3 box = V.box_size.xyz;
 	float box_top = lo.y + box.y;
+	float t_stop = min(t_scene, MARCH_FAR);
+
 	vec3 inv = 1.0 / (rd + vec3(0.00001));
 	vec3 t0 = (lo - eye) * inv;
 	vec3 t1 = (lo + box - eye) * inv;
 	vec3 a3 = min(t0, t1);
 	vec3 b3 = max(t0, t1);
-	float box_near = max(max(max(a3.x, a3.y), a3.z), 0.0);
-	float box_far = min(min(min(b3.x, b3.y), b3.z), t_scene);
+	vec2 s_box = vec2(max(max(max(a3.x, a3.y), a3.z), 0.0), min(min(min(b3.x, b3.y), b3.z), t_stop));
 
-	// trecho do funil: cilindro em volta do eixo (raio de 4 núcleos), entre o topo da caixa e a nuvem
-	vec2 fs = slab(box_top, CLOUD_BASE + 40.0, eye.y, rd.y);
-	float f_near = max(fs.x, 0.0);
-	float f_far = min(fs.y, t_scene);
-	{
-		float mid_y = (box_top + CLOUD_BASE) * 0.5;
-		vec2 c = V.center.xz + V.vortex.zw * mid_y;
-		float Rc = V.center.w * (1.0 + V.vortex.y * CLOUD_BASE) * 4.0 + 30.0;
-		vec2 o = eye.xz - c;
-		float qa = dot(rd.xz, rd.xz);
-		float qb = dot(o, rd.xz);
-		float qc = dot(o, o) - Rc * Rc;
-		float disc = qb * qb - qa * qc;
-		if (disc > 0.0 && qa > 1.0e-8) {
-			float sq = sqrt(disc);
-			f_near = max(f_near, (-qb - sq) / qa);
-			f_far = min(f_far, (-qb + sq) / qa);
-		} else {
-			f_far = -1.0;
+	vec2 s_low = vec2(1.0, -1.0);
+	vec2 s_wall = vec2(1.0, -1.0);
+	float slab_low;
+	if (HURRICANE) {
+		g_deck_low = CLOUD_BASE - 150.0;
+		slab_low = g_deck_low;
+	} else {
+		float margin = WALL_ERODE * 0.75 * CS_RAGGED + DECK_SOFT * CS_SOFT;
+		// fundo da nuvem-parede e fundo da base fora dela (com a cauda)
+		g_deck_low = max(CLOUD_BASE + 14.0 - CS_DROP - 30.0 - margin, 0.0);
+		slab_low = CLOUD_BASE + 14.0 - 0.55 * CS_DROP - 30.0 - margin;
+		float R1 = CS_R0 * (1.0 + CS_WIDEN * g_deck_low);
+		float rad_low = cs_funnel_radius(g_deck_low, R1) * 1.15 + 2.5 * g_edge * max(CS_RAGGED, 0.5) + 14.0;
+		s_low = cyl_span(eye, rd, V.center.xz, rad_low, 0.0, g_deck_low);
+		s_low.y = min(s_low.y, t_stop);
+		s_wall = cyl_span(eye, rd, V.center.xz, CS_RW * 1.6 + 60.0 + abs(CS_BEND) * 2.0, g_deck_low, slab_low);
+		s_wall.y = min(s_wall.y, t_stop);
+	}
+	float inv_y = 1.0 / (abs(rd.y) < 1.0e-5 ? 1.0e-5 : rd.y);
+	float da = (slab_low - eye.y) * inv_y;
+	float db = (RENDER_TOP - eye.y) * inv_y;
+	vec2 s_deck = vec2(max(min(da, db), 0.0), min(max(da, db), t_stop));
+	if (!HURRICANE) {
+		// além da borda da tempestade (do lado do sol) a laje está vazia: corta o trecho
+		float limit = CS_SLOT + 165.0;
+		float a0 = dot(eye.xz - V.center.xz, g_sunh);
+		float b0 = dot(rd.xz, g_sunh);
+		if (b0 > 1.0e-5) {
+			s_deck.y = min(s_deck.y, (limit - a0) / b0);
+		} else if (b0 < -1.0e-5) {
+			s_deck.x = max(s_deck.x, (limit - a0) / b0);
+		} else if (a0 > limit) {
+			s_deck.y = -1.0;
 		}
 	}
 
-	// trecho da camada de nuvem, limitado ao raio do volume desenhado
-	vec2 ds = slab(CLOUD_BASE - 130.0, RENDER_TOP, eye.y, rd.y);
-	float d_near = max(ds.x, 0.0);
-	float d_far = min(min(ds.y, t_scene), d_near + 1500.0);
+	float t_first = 1.0e9;
+	float t_last = 0.0;
+	if (s_box.y > s_box.x) { t_first = min(t_first, s_box.x); t_last = max(t_last, s_box.y); }
+	if (s_low.y > s_low.x) { t_first = min(t_first, s_low.x); t_last = max(t_last, s_low.y); }
+	if (s_wall.y > s_wall.x) { t_first = min(t_first, s_wall.x); t_last = max(t_last, s_wall.y); }
+	if (s_deck.y > s_deck.x) { t_first = min(t_first, s_deck.x); t_last = max(t_last, s_deck.y); }
 
-	// a caixa fica sempre abaixo dos outros dois trechos: olhando para cima ela vem primeiro
-	bool box_first = rd.y >= 0.0 || eye.y < box_top;
+	vec3 color = vec3(0.0);
+	float trans = 1.0;
 
-	for (int pass = 0; pass < 3; pass++) {
-		int which = box_first ? pass : 2 - pass;
-		if (trans < 0.01) break;
+	// passo: proporcional à distância, entre um mínimo (câmera dentro da nuvem) e um máximo
+	float steps = max(V.cam_z.w, 16.0);
+	float grow = 1.45 / steps;
+	float step_min = 180.0 / steps;
+	float t = t_first + clamp(t_first * grow, step_min, 70.0) * ign;
+	float sigma_scale = K_COND * DENS_GAIN;
 
-		if (which == 0 && box_far > box_near) {
-			// ---- caixa da simulação ----
-			int steps = int(V.cam_z.w);
-			float dl = (box_far - box_near) / float(steps);
-			float t = box_near + dl * ign;
-			for (int i = 0; i < steps; i++) {
-				vec3 pos = eye + rd * t;
-				vec3 uvw = (pos - lo) / box;
-				vec4 d = textureLod(dens_tex, uvw, 0.0);
-				float sigma = d.a * DENS_GAIN;
-				if (sigma > 0.0004) {
-					vec4 sh = textureLod(shadow_tex, uvw, 0.0);
-					float mass = d.r * K_COND + d.g * K_DUST + d.b * K_SMOKE + 1.0e-6;
-					vec3 albedo = (ALBEDO_COND * d.r * K_COND + ALBEDO_DUST * d.g * K_DUST + ALBEDO_SMOKE * d.b * K_SMOKE) / mass;
-					// relevo: a normal é o gradiente da extinção (as dobras que a sombra grossa não mostra)
-					const vec3 e = vec3(0.012, 0.024, 0.012);
-					vec3 slope = vec3(
-						textureLod(dens_tex, uvw + vec3(e.x, 0.0, 0.0), 0.0).a,
-						textureLod(dens_tex, uvw + vec3(0.0, e.y, 0.0), 0.0).a,
-						textureLod(dens_tex, uvw + vec3(0.0, 0.0, e.z), 0.0).a) - d.a;
-					vec3 nrm = normalize(-slope + vec3(1.0e-5));
-					float facing = dot(nrm, sun) * 0.5 + 0.5;
-					float up = nrm.y * 0.5 + 0.5;
-					vec3 lit = albedo * (sun_light * sh.r * phase * (0.25 + 0.75 * facing)
-						+ sky_light * (0.25 + 0.75 * sh.g) * (0.45 + 0.55 * up) + flash_light(nrm, 0.4 + 0.6 * sh.g));
-					float seg = exp(-sigma * dl);
-					color += lit * (1.0 - seg) * trans;
-					trans *= seg;
-					if (trans < 0.01) break;
-				}
-				t += dl;
-			}
-		} else if (which == 1 && f_far > f_near) {
-			// ---- funil acima da caixa ----
-			const int STEPS = 40;
-			float dl = (f_far - f_near) / float(STEPS);
-			float t = f_near + dl * ign;
-			for (int i = 0; i < STEPS; i++) {
-				vec3 pos = eye + rd * t;
-				vec3 n;
-				float inside;
-				float q = funnel_density(pos, n, inside);
-				// some para dentro da camada de nuvem
-				q *= 1.0 - sstep(CLOUD_BASE - 10.0, CLOUD_BASE + 40.0, pos.y);
-				float sigma = q * K_COND * DENS_GAIN;
-				if (sigma > 0.0004) {
-					// o lado do sol acende; o lado de trás e o miolo ficam na sombra do próprio funil
-					float facing = dot(n, sun) * 0.5 + 0.5;
-					float self_shadow = exp(-inside * 4.0 * (1.3 - facing));
-					float up = n.y * 0.5 + 0.5;
-					// mais escuro perto da base da nuvem, que tampa o céu
-					float under = mix(1.0, 0.55, sstep(CLOUD_BASE - 120.0, CLOUD_BASE, pos.y));
-					vec3 lit = ALBEDO_COND * under * (sun_light * facing * facing * phase * self_shadow
-						+ sky_light * (0.3 + 0.7 * up) * (0.4 + 0.6 * self_shadow) + flash_light(n, 0.4 + 0.6 * self_shadow));
-					float seg = exp(-sigma * dl);
-					color += lit * (1.0 - seg) * trans;
-					trans *= seg;
-					if (trans < 0.01) break;
-				}
-				t += dl;
-			}
-		} else if (which == 2 && d_far > d_near) {
-			// ---- camada de nuvem ----
-			const int STEPS = 28;
-			float dl = (d_far - d_near) / float(STEPS);
-			float t = d_near + dl * ign;
-			for (int i = 0; i < STEPS; i++) {
-				vec3 pos = eye + rd * t;
-				float q = deck_density(pos);
-				// a nuvem some na névoa perto da borda do volume desenhado
-				float horiz = length(pos.xz - eye.xz);
-				float fade = 1.0 - sstep(V.fog.w * 0.6, V.fog.w, horiz);
-				float sigma = q * fade;
-				if (sigma > 0.0002) {
-					// base escura, com a luz do horizonte entrando por baixo e pelos lados
-					float into = sstep(CLOUD_BASE - 60.0, CLOUD_BASE + 90.0, pos.y);
-					// relevo da base: o ruído que define a altura também clareia e escurece as barrigas
-					float belly = noise_a((pos + vec3(VTIME * 6.0, 0.0, VTIME * 3.0)) / 97.0 + 0.2);
-					// o clarão acende a base da nuvem do lado do raio (antes: 6,0 em todo o céu)
-					float toward = max(dot(rd, V.flash_dir.xyz), 0.0);
-					vec3 lit = mix(V.fog.rgb * (0.2 + 0.25 * belly), sky_light * 0.12, into) + sun_light * 0.03 * phase
-						+ FLASH_COLOR * (flash * 2.2 * (0.3 + 0.7 * toward * toward) * (1.0 - into));
-					float seg = exp(-sigma * dl);
-					color += lit * (1.0 - seg) * trans;
-					trans *= seg;
-					if (trans < 0.01) break;
-				}
-				t += dl;
-			}
+	for (int i = 0; i < 220; i++) {
+		if (t >= t_last || trans < 0.02) break;
+		bool in_box = t >= s_box.x && t < s_box.y;
+		if (!(in_box || (t >= s_low.x && t < s_low.y) || (t >= s_wall.x && t < s_wall.y) || (t >= s_deck.x && t < s_deck.y))) {
+			// vazio: salta para o começo do próximo trecho
+			float next = 1.0e9;
+			if (s_box.y > s_box.x && s_box.x > t) next = min(next, s_box.x);
+			if (s_low.y > s_low.x && s_low.x > t) next = min(next, s_low.x);
+			if (s_wall.y > s_wall.x && s_wall.x > t) next = min(next, s_wall.x);
+			if (s_deck.y > s_deck.x && s_deck.x > t) next = min(next, s_deck.x);
+			if (next > 1.0e8) break;
+			t = next + clamp(next * grow, step_min, 70.0) * ign;
+			continue;
 		}
+		float dl = clamp(t * grow, step_min, 70.0);
+		vec3 pos = eye + rd * t;
+
+		// ---- densidade: forma analítica + perturbação do solver dentro da caixa ----
+		vec4 dd = vec4(0.0);
+		vec3 uvw = vec3(0.0);
+		float wbox = 0.0;
+		if (in_box) {
+			uvw = (pos - lo) / box;
+			dd = textureLod(dens_tex, uvw, 0.0);
+			vec2 edge2 = min(uvw.xz, 1.0 - uvw.xz) * box.xz;
+			wbox = (1.0 - sstep(box_top - 30.0, box_top - 2.0, pos.y)) * sstep(0.0, 14.0, min(edge2.x, edge2.y));
+		}
+		float d_e;
+		float soft;
+		float wsurf;
+		vec2 radial;
+		float hollow;
+		float erosion;
+		float cond = cloud_fine(pos, dd.r, wbox, d_e, soft, wsurf, radial, hollow, erosion);
+		float ext_cond = cond * K_COND;
+		if (dd.g > 0.002) {
+			// a nuvem de detritos é granulada, não lisa: o ruído fino que gira com o funil a rasga
+			vec2 dq = cs_rot(pos.xz - V.center.xz, g_spin * 0.25 * VTIME);
+			vec4 gn = textureLod(cloud_tex, vec3(dq.x, pos.y * 1.3 - VTIME * 3.0, dq.y) / 57.0, 0.0);
+			dd.g *= 0.2 + 3.0 * gn.b * gn.a;
+		}
+		float ext_dust = dd.g * K_DUST;
+		float ext_smoke = dd.b * K_SMOKE;
+		float ext_solid = ext_dust + ext_smoke;
+		// no fim do alcance a nuvem some aos poucos (já está atrás de 2 a 3 profundidades de névoa)
+		float sigma = (ext_cond + ext_solid) * DENS_GAIN * (1.0 - sstep(0.8 * MARCH_FAR, MARCH_FAR, t));
+
+		if (sigma > 0.0003) {
+			// ---- luz ----
+			float depth_in = max(d_e + soft, 0.0);
+			// oclusão do ambiente pela profundidade dentro da nuvem (livre caminho médio ~6 m)
+			float occ = exp(-depth_in * sigma_scale * 0.7);
+			// relevo: o fundo de um vinco fica tapado pelos bojos vizinhos, a ponta do bojo vê o
+			// horizonte inteiro. `erosion + d_e` é a profundidade em relação à forma lisa.
+			float envelope = erosion + d_e + mix(0.8 * g_edge, 20.0, wsurf);
+			occ *= 0.25 + 0.75 * exp(-max(envelope, 0.0) / mix(1.3 * g_edge, 24.0, wsurf));
+			// dentro do tubo a luz chega pela parede e pela boca: a face interna não fica preta
+			occ = max(occ, 0.45 * (1.0 - hollow));
+			float open_sun = deck_sun(pos, sun);
+			vec3 lit = vec3(0.0);
+			if (occ > 0.004 || ext_solid > 1.0e-6 || (open_sun > 0.004 && depth_in * sigma_scale < 9.0)) {
+				// sombra até o sol: só quando o sol pode chegar (senão vale a profundidade do ponto)
+				vec2 tau = vec2(40.0, depth_in * sigma_scale);
+				vec4 sh = in_box ? textureLod(shadow_tex, uvw, 0.0) : vec4(1.0);
+				if (open_sun > 0.004) {
+					if (ext_cond < 0.06 * ext_solid) {
+						// só poeira: a sombra do funil vem da textura do solver (r = tudo, b = só a
+						// poeira), sem marchar até o sol. É o que deixa barata a nuvem de detritos.
+						tau = vec2(-log(max(sh.r / max(sh.b, 1.0e-3), 1.0e-4)), 0.0);
+					} else {
+						tau = sun_depth(pos, sun, erosion);
+					}
+				}
+				// borda "powder": a pele voltada para a luz espalha pouco de volta
+				float powder = 1.0 - 0.55 * exp(-depth_in * 0.3);
+				// oitavas de espalhamento múltiplo (Wrenninge 2013): o lado iluminado fica branco
+				// sem clarear o lado de sombra. Perto da câmera a fase vale; depois de atravessar
+				// nuvem a luz já chega difusa.
+				float deep = 1.0 - trans;
+				float ms = (mix(ph0, 1.0, deep) * exp(-tau.x) + 0.4 * mix(ph1, 1.0, deep) * exp(-0.6 * tau.x)
+					+ 0.1 * ph2 * exp(-0.45 * tau.x)) / 1.5;
+				vec3 direct = sun_light * (open_sun * sh.b);
+				// ambiente: vem do horizonte. O lado do céu aberto é creme; quanto mais tapado desse
+				// lado (tau de perto), mais só o cinza do lado da chuva
+				float open_side = exp(-0.6 * tau.y);
+				// a face de baixo da base e da nuvem-parede vê o anel inteiro do horizonte e o
+				// chão iluminado; a parede do funil vê meio anel (ganhos 4 e 0,5: calibrados para a
+				// base ficar ~1/15 da faixa do horizonte e o funil em contraluz não passar dela)
+				vec3 amb = (amb_cool + amb_warm * (open_side * (0.3 + 0.7 * open_sun))) * (occ * mix(0.7, 6.5, wsurf));
+				vec3 n = normalize(mix(vec3(radial.x, 0.25, radial.y), vec3(0.0, -1.0, 0.0), wsurf));
+				lit = ALBEDO_COND * (direct * (ms * powder) + amb + flash_light(n, 0.3 + 0.7 * occ));
+				if (ext_solid > 1.0e-6) {
+					// poeira e pó de destroço: cor do solo, sombra do funil (analítica) e da própria poeira
+					vec3 albedo = (ALBEDO_DUST * ext_dust + ALBEDO_SMOKE * ext_smoke) / ext_solid;
+					vec3 lit_dust = albedo * (direct * (ph_dust * exp(-tau.x))
+						+ (amb_cool + amb_warm * open_side) * (0.25 + 0.75 * sh.g) + flash_light(n, 0.4 + 0.6 * sh.g));
+					lit = (lit * ext_cond + lit_dust * ext_solid) / (ext_cond + ext_solid);
+				}
+			}
+			// a amostra é vista através da névoa que está na frente dela
+			vec3 haze_light;
+			float haze_t = atmo_eval(atmo, t, haze_light);
+			float seg = exp(-sigma * dl);
+			color += (lit * haze_t + haze_light) * ((1.0 - seg) * trans);
+			trans *= seg;
+		}
+		t += dl;
 	}
 
 	imageStore(dst, px, vec4(color, trans));

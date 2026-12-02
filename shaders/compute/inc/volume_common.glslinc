@@ -13,12 +13,17 @@ layout(set = 0, binding = 0, std140) uniform VolumeParams {
 	vec4 sky_color;  // rgb luz difusa do céu · w = filtro temporal
 	vec4 center;     // xyz centro do vórtice no chão · w = raio do núcleo R0
 	vec4 vortex;     // vmax, alargamento por metro, inclinação x, inclinação z
-	vec4 look;       // ganho de densidade, densidade da camada de nuvem, tempo, intensidade do vórtice
+	vec4 look;       // ganho de densidade, livre, tempo, intensidade do vórtice
 	vec4 sizes;      // largura e altura do alvo do raymarch · largura e altura da tela
-	vec4 fog;        // rgb cor da névoa do horizonte · w = raio do volume desenhado (m)
+	vec4 fog;        // rgb névoa distante do lado oposto ao sol · w = alcance da marcha (m)
 	vec4 sub;        // subvórtices: quantidade, fase, raio da órbita / R, força / vmax
 	vec4 post;       // vinheta, grão, clarão do relâmpago (0..1), modo (0 tornado, 1 furacão)
-	vec4 flash_dir;  // xyz direção da cena para o raio (unitário) · w livre
+	vec4 flash_dir;  // xyz direção da cena para o raio (unitário) · w = duas células (0..1)
+	vec4 shape;      // nuvem-parede: rebaixamento (m), raio (m) · núcleo oco (0..1) · erosão da borda
+	vec4 shape2;     // curvatura do eixo (m) · distância da fenda clara ao eixo (m) · suavidade da borda · luz ambiente no condensado
+	vec4 wind;       // xyz vento ambiente a 10 m (m/s) · w = extinção da névoa junto ao chão (1/m)
+	vec4 horizon;    // rgb névoa distante do lado do sol (a faixa clara do horizonte) · w = extinção da cortina de chuva (1/m)
+	vec4 haze;       // rgb névoa de perto, debaixo da tempestade · w = até que distância ela é a de perto (m)
 	// chuva e granizo em espaço de tela (volume_composite.comp; quem preenche é Rain.gpu)
 	vec4 rain_axis;  // xyz direção em que a gota anda em relação à câmera (unitário) · w = fase da chuva (m)
 	vec4 rain_e1;    // xyz perpendicular ao eixo · w = quantidade de chuva na câmera (0..1)
@@ -30,16 +35,22 @@ layout(set = 0, binding = 0, std140) uniform VolumeParams {
 #define CLOUD_BASE   V.box_min.w
 #define RENDER_TOP   V.box_size.w
 #define DENS_GAIN    V.look.x
-#define DECK_DENSITY V.look.y
 #define VTIME        V.look.z
 #define VINTENSITY   V.look.w
 #define HISTORY      V.sky_color.w
+#define MARCH_FAR    V.fog.w
+#define HAZE_EPS     V.wind.w
+#define HAZE_NEAR    V.haze.w
+#define RAIN_EPS     V.horizon.w
+#define HURRICANE    (V.post.w > 0.5)
+// altura de escala da névoa (m): estimativa (camada de mistura rasa sob a tempestade)
+#define HAZE_H       300.0
 
 #define PI 3.14159265358979
 #define TAU 6.28318530717959
 #define RHO_AIR 1.2
 #define GRAVITY 9.81
-#define K_COND  0.085
+#define K_COND  0.17
 #define K_DUST  0.045
 #define K_SMOKE 0.07
 
@@ -58,4 +69,138 @@ vec3 flash_light(vec3 n, float open) {
 float sstep(float e0, float e1, float x) {
 	float t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
 	return t * t * (3.0 - 2.0 * t);
+}
+
+// ----------------------------------------------------------------------
+// Atmosfera entre a câmera e o que se vê: névoa + cortina de chuva distante.
+// Uma função só para o raymarch (cada amostra de nuvem é vista através dela) e para a
+// composição (a cena e o céu, na resolução cheia): é o que fecha chão, céu e nuvem no
+// horizonte com a mesma cor. Substitui a névoa do Environment do Godot.
+// Tudo aqui é parâmetro de arte calibrado contra a tabela de luminâncias de
+// docs/pesquisa/07-referencias-visuais.md §3.7; não há medida de extinção por trás.
+// ----------------------------------------------------------------------
+
+vec2 rot2(vec2 v, float a) {
+	float c = cos(a);
+	float s = sin(a);
+	return vec2(v.x * c - v.y * s, v.x * s + v.y * c);
+}
+
+// Profundidade óptica da névoa de 0 a t num raio com inclinação rd_y: a extinção cai com
+// a altura, eps · exp(-y / H) (integral fechada).
+float haze_depth(float rd_y, float t, float eps) {
+	float x = rd_y / HAZE_H * t;
+	float k = eps * exp(-max(V.eye.y, 0.0) / HAZE_H);
+	float f = abs(x) < 1.0e-3 ? 1.0 - 0.5 * x : (1.0 - exp(-x)) / x;
+	return k * t * f;
+}
+
+// Furacão: a visibilidade varia em bandas que passam com o vento (0,45 a 2,2 vezes a
+// extinção média). No tornado vale 1.
+float haze_bands(vec3 rd) {
+	if (!HURRICANE) return 1.0;
+	vec2 w = V.wind.xz;
+	float speed = length(w) + 1.0e-3;
+	vec2 dir = w / speed;
+	vec2 at = V.eye.xz + rd.xz * 220.0;
+	float u = (dot(at, dir) - VTIME * speed * 0.55) / 620.0;
+	float v = dot(at, vec2(-dir.y, dir.x)) / 900.0;
+	float n = sin(u + 1.4 * sin(v * 1.3 + 0.7)) * 0.6 + sin(u * 2.3 + 1.9 + 0.8 * sin(v * 2.1)) * 0.4;
+	return max(1.1 + 0.85 * n + 0.25 * sin(VTIME * 0.9 + u * 7.0), 0.3);
+}
+
+// Cor da névoa distante (a faixa do horizonte) para onde o raio olha: creme do lado do
+// sol (céu aberto atrás da tempestade), cinza-frio do lado oposto.
+vec3 horizon_color(vec3 rd) {
+	vec2 h = rd.xz / max(length(rd.xz), 1.0e-5);
+	vec2 s = V.sun_dir.xz / max(length(V.sun_dir.xz), 1.0e-5);
+	float toward = dot(h, s) * 0.5 + 0.5;
+	vec3 c = mix(V.fog.rgb, V.horizon.rgb, toward * toward);
+	// para cima a névoa distante perde o creme do horizonte (mais fina, mais azulada)
+	float up = sstep(0.02, 0.4, rd.y);
+	return c * mix(vec3(1.0), vec3(0.62, 0.7, 0.8), up);
+}
+
+// O que não muda ao longo de um raio: calculado uma vez por pixel (atmo_setup) e usado em
+// cada amostra (atmo_eval).
+struct Atmo {
+	float rd_y;
+	float eps;      // extinção da névoa junto ao chão (1/m), já com as bandas do furacão
+	float t_max;    // o raio que desce para no chão
+	vec3 near;      // névoa de perto
+	vec3 far;       // névoa distante (faixa do horizonte)
+	float rain_t0;  // trecho do raio dentro da cortina de chuva
+	float rain_t1;
+	float rain_k;   // extinção da chuva (1/m), com as estrias
+};
+
+// Cortina de chuva (o núcleo de precipitação, do lado oposto ao céu aberto): um semiespaço
+// que começa a 2,6 raios da nuvem-parede do eixo, só abaixo da base da nuvem, com estrias
+// quase verticais. Aqui só a geometria: o trecho [t0, t1] do raio que passa por ela.
+void rain_setup(vec3 rd, inout Atmo a) {
+	a.rain_t0 = 0.0;
+	a.rain_t1 = -1.0;
+	a.rain_k = 0.0;
+	if (RAIN_EPS <= 0.0 || HURRICANE) return;
+	vec2 n = rot2(-V.sun_dir.xz / max(length(V.sun_dir.xz), 1.0e-5), 0.61);
+	float s0 = dot(V.eye.xz - V.center.xz, n) - 2.6 * V.shape.y - 120.0;
+	float b = dot(rd.xz, n);
+	float t0 = 0.0;
+	float t1 = 30000.0;
+	if (b > 1.0e-4) {
+		t0 = max(-s0 / b, 0.0);
+	} else if (b < -1.0e-4) {
+		t1 = -s0 / b;
+	} else if (s0 < 0.0) {
+		return;
+	}
+	float top = CLOUD_BASE + 20.0;
+	if (rd.y > 1.0e-4) {
+		t1 = min(t1, (top - V.eye.y) / rd.y);
+	} else if (V.eye.y > top) {
+		if (rd.y > -1.0e-4) return;
+		t0 = max(t0, (top - V.eye.y) / rd.y);
+	}
+	if (t1 <= t0) return;
+	vec3 pin = V.eye.xyz + rd * t0;
+	float u = dot(pin.xz, vec2(-n.y, n.x)) + pin.y * 0.14;
+	float streak = sin(u * 0.031 + 1.7 * sin(u * 0.0117)) * 0.5 + sin(u * 0.083 + 2.0 + sin(u * 0.019)) * 0.3 + sin(u * 0.21 + 0.6) * 0.2;
+	a.rain_t0 = t0;
+	a.rain_t1 = t1;
+	a.rain_k = RAIN_EPS * (0.75 + 0.55 * streak);
+}
+
+Atmo atmo_setup(vec3 rd) {
+	Atmo a;
+	a.rd_y = rd.y;
+	a.eps = HAZE_EPS * haze_bands(rd);
+	a.t_max = rd.y < -1.0e-5 ? min(30000.0, max(V.eye.y, 0.5) / -rd.y) : 30000.0;
+	// o clarão do relâmpago acende a névoa de perto
+	a.near = V.haze.rgb + FLASH_COLOR * (V.post.z * 0.35);
+	a.far = horizon_color(rd);
+	rain_setup(rd, a);
+	return a;
+}
+
+// Transmissão da atmosfera de 0 a t (m) e a luz que ela espalha para a câmera nesse
+// trecho (`light`, já integrada: cor final = fundo · T + light).
+float atmo_eval(Atmo a, float t, out vec3 light) {
+	t = min(t, a.t_max);
+	float t_near = exp(-haze_depth(a.rd_y, min(t, HAZE_NEAR), a.eps));
+	float t_haze = exp(-haze_depth(a.rd_y, t, a.eps));
+	light = a.near * (1.0 - t_near) + a.far * (t_near - t_haze);
+	float len = max(min(t, a.rain_t1) - a.rain_t0, 0.0);
+	if (len > 0.0) {
+		// borda mole (os primeiros ~350 m rendem pouco) e teto de 2,6 km de chuva
+		float t_rain = exp(-a.rain_k * min(len * len / (len + 350.0), 2600.0));
+		// a chuva fica atrás da névoa: um véu leitoso, mais claro que a nuvem e mais escuro que
+		// a faixa do horizonte (0,3 a 0,5 dela depois do tone mapping)
+		light += (V.fog.rgb * 1.35 + V.horizon.rgb * 0.03) * (t_haze * (1.0 - t_rain));
+		t_haze *= t_rain;
+	}
+	return t_haze;
+}
+
+float atmosphere(vec3 rd, float t, out vec3 light) {
+	return atmo_eval(atmo_setup(rd), t, light);
 }

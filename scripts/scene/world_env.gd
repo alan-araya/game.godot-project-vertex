@@ -8,18 +8,24 @@ extends RefCounted
 
 const GROUND_SHADER := preload("res://shaders/spatial/ground.gdshader")
 const SKY_SHADER := preload("res://shaders/sky/storm_sky.gdshader")
-const GROUND_SIZE := 2400.0
+## O plano do chão vai além do plano distante da câmera (3 km): quem o faz sumir é a
+## névoa do volume (atmosphere() em inc/volume_common.glslinc), não a borda da malha.
+const GROUND_SIZE := 9000.0
 
 ## As mesmas cores que o raymarch usa (WindVolumeEffect.sun_color / sky_color /
 ## fog_color): a cena e o volume têm de parecer iluminados pelo mesmo céu.
 const SUN_COLOR := Color(1.0, 0.86, 0.68)
 const SKY_COLOR := Color(0.42, 0.47, 0.5)
-const FOG_COLOR := Color(0.5, 0.52, 0.5)
+const FOG_COLOR := Color(0.4, 0.43, 0.44)
+## Ganho HDR da faixa clara do horizonte do lado do sol (céu e névoa distante): ela tem de
+## ser o elemento mais brilhante do quadro, 8 a 25 vezes a base da nuvem (guia, §3.7).
+const HORIZON_GAIN := 2.6
 
 var environment: Environment
 var sun: DirectionalLight3D
 var ground: StaticBody3D
 var flash_light: DirectionalLight3D
+var _overcast := false
 
 
 func setup(root: Node3D, world_environment: WorldEnvironment) -> void:
@@ -28,7 +34,8 @@ func setup(root: Node3D, world_environment: WorldEnvironment) -> void:
 	sky_material.shader = SKY_SHADER
 	sky_material.set_shader_parameter("sun_dir", SimConfig.SUN_DIR.normalized())
 	sky_material.set_shader_parameter("sun_color", SUN_COLOR)
-	sky_material.set_shader_parameter("horizon_cool", SKY_COLOR.lerp(FOG_COLOR, 0.5))
+	sky_material.set_shader_parameter("horizon_cool", FOG_COLOR)
+	sky_material.set_shader_parameter("horizon_warm", Color(0.98, 0.86, 0.68) * HORIZON_GAIN)
 	var sky := Sky.new()
 	sky.sky_material = sky_material
 	# Modo REALTIME (pede radiância de 256). O céu não muda no tempo, mas no modo QUALITY
@@ -50,7 +57,10 @@ func setup(root: Node3D, world_environment: WorldEnvironment) -> void:
 	environment.tonemap_mode = Environment.TONE_MAPPER_AGX
 	environment.tonemap_exposure = 1.0
 	environment.tonemap_white = 6.0
-	environment.fog_enabled = true
+	# A névoa de distância é a do volume (WindVolumeEffect: a mesma função para a cena, o céu
+	# e a nuvem, que é o que fecha o horizonte sem emenda). A do Environment só liga com
+	# `--no-volume` (main.gd), para a cena não ficar sem névoa nenhuma.
+	environment.fog_enabled = false
 	environment.fog_mode = Environment.FOG_MODE_EXPONENTIAL
 	environment.fog_light_color = FOG_COLOR
 	environment.fog_density = 0.0011
@@ -156,6 +166,17 @@ func debug_set(key: String, value: float) -> void:
 			environment.glow_enabled = value > 0.5
 		_:
 			push_warning("WorldEnv.debug_set: chave desconhecida: " + key)
+
+
+## Furacão: céu todo coberto, sem sol direto (a luz é a difusa da camada de nuvem). No
+## tornado o sol baixo entra por baixo da base, pelo lado do céu aberto.
+func set_overcast(on: bool) -> void:
+	if on == _overcast:
+		return
+	_overcast = on
+	sun.light_energy = 0.22 if on else 1.45
+	environment.ambient_light_sky_contribution = 0.15 if on else 0.5
+	environment.ambient_light_energy = 1.9 if on else 1.7
 
 
 func set_flash(amount: float) -> void:
