@@ -89,14 +89,17 @@ export_path="build/ProjectVortex.exe"
 
 debug/export_console_wrapper=2
 binary_format/embed_pck=false
-application/modify_resources=false
+application/modify_resources=true
+application/icon="res://icon.ico"
 ```
 
 - `include_filter`: os kernels de compute (`.comp`, `.glslinc`) são lidos como texto pelo `GpuKit` e,
   sem isto, não entram no pacote;
 - `exclude_filter`: em `logs/` há `.wav` de depuração importados, que iriam junto;
 - `export_console_wrapper=2`: gera também o `ProjectVortex.console.exe`, que mostra a saída no terminal;
-- `modify_resources=false`: dispensa o `rcedit` (o executável fica com o ícone padrão).
+- `modify_resources=true` e `application/icon`: o Godot 4.8 grava sozinho (sem `rcedit`) o ícone
+  `icon.ico` e o nome do projeto no executável. O `icon.ico` (16 a 256 px) é tirado do `icon.svg`;
+  a janela usa o mesmo arquivo (`config/windows_native_icon` no `project.godot`).
 
 Depois:
 
